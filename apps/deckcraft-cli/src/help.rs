@@ -19,7 +19,7 @@ The shapes of one slide, with their ids, boxes and text, come from the slide.ins
     },
     Subcommand {
         name: "render",
-        usage: "render (FILE | --sample) [--slide N | --all] [--scale S] [--edit] [--transparent] OUT",
+        usage: "render (FILE | --sample) [--slide N | --all] [--scale S] [--edit] [--transparent] [--strict] OUT",
         summary: "draw slides as PNG images",
         details: "Draws slides of FILE, or of the sample presentation with --sample, as PNG images. FILE comes first;
 OUT is the image to write. With --all, OUT is a folder that gets one slide-01.png, slide-02.png… per
@@ -29,6 +29,8 @@ slide. Prints each image's path and size.
   --scale S        pixels per point, 2 by default: a 960×540 slide becomes 1920×1080
   --edit           draw what the editor shows: placeholder prompts and their dashed outlines
   --transparent    leave the slide background out, so only what is on the slide is drawn
+  --strict         write nothing and exit 3 when a slide or picture of FILE couldn't be read; one
+                   JSON line on stderr names them (dropped_slides, missing_pictures)
 
   deckcraft-cli render deck.deckcraft --slide 2 slide-3.png",
     },
@@ -48,11 +50,15 @@ OUT-t0.250.png and so on. Prints each image's path, size, transition and time.
     },
     Subcommand {
         name: "convert",
-        usage: "convert IN OUT",
+        usage: "convert IN OUT [--strict]",
         summary: "save a presentation in the format OUT's extension names",
         details: "Opens IN (.deckcraft or .pptx) and writes it to OUT, in the format OUT's extension names:
 .deckcraft, .pptx, .pdf, .txt or .md for the outline, .png or .jpg for the first slide, .gif for an
 animated GIF with one frame per slide. Other extensions are refused. Prints OUT.
+
+  --strict    write nothing and exit 3 when a slide or picture of IN couldn't be read (without it
+              they are left out with a warning and the exit code is 0); one JSON line on stderr
+              names them (strict, dropped_slides, missing_pictures)
 
   deckcraft-cli convert deck.deckcraft deck.pptx",
     },

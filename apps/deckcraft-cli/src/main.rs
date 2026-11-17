@@ -92,9 +92,9 @@ fn main() -> ExitCode {
         }
         Some("info") => report(info(rest)),
         Some("bench") => report(bench(rest)),
-        Some("render") => report(render(rest)),
+        Some("render") => report_checked(render_checked(rest)),
         Some("render-transition") => report(render_transition(rest)),
-        Some("convert") => report(convert(rest)),
+        Some("convert") => report_checked(convert_checked(rest)),
         Some("run") => report(run(rest)),
         Some("commands") => {
             let f = rest.first().map(|x| x.to_lowercase());
@@ -153,17 +153,81 @@ fn report(r: Result<(), String>) -> ExitCode {
 }
 
 fn open(s: &mut Session, input: Option<&str>, sample: bool) -> Result<(), String> {
+    open_reporting(s, input, sample).map(|_| ())
+}
+
+/// `open`, answering what `file.open` said about the file (`lostSlides`, `damagedMedia`), or
+/// `null` for the sample and a new deck.
+fn open_reporting(s: &mut Session, input: Option<&str>, sample: bool) -> Result<Value, String> {
     if sample {
-        return deckcraft_engine::sample::open_sample(s).map_err(|e| e.to_string());
+        return deckcraft_engine::sample::open_sample(s).map(|_| Value::Null).map_err(|e| e.to_string());
     }
     match input {
         Some(p) => {
             let opened = s.execute("file.open", &json!({"path": p})).map_err(|e| e.to_string())?;
             warn_if_damaged(p, &opened);
-            Ok(())
+            Ok(opened)
         }
-        None => s.execute("file.new", &json!({})).map(|_| ()).map_err(|e| e.to_string()),
+        None => s.execute("file.new", &json!({})).map(|_| Value::Null).map_err(|e| e.to_string()),
     }
+}
+
+/// Why `convert` or `render` wrote nothing.
+#[derive(Debug)]
+enum Refused {
+    /// Exit 1: the message.
+    Failed(String),
+    /// Exit 3 (`--strict`): the one JSON line naming what would have been left out.
+    Strict(String),
+}
+
+impl Refused {
+    #[cfg(test)]
+    fn message(&self) -> &str {
+        match self {
+            Self::Failed(m) | Self::Strict(m) => m,
+        }
+    }
+}
+
+impl From<String> for Refused {
+    fn from(e: String) -> Self {
+        Self::Failed(e)
+    }
+}
+
+impl From<&str> for Refused {
+    fn from(e: &str) -> Self {
+        Self::Failed(e.into())
+    }
+}
+
+/// 0 written, 1 failed, 3 refused by `--strict` (its JSON line on stderr), as wordcraft-cli.
+fn report_checked(r: Result<(), Refused>) -> ExitCode {
+    match r {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Refused::Failed(e)) => {
+            eprintln!("deckcraft-cli: {e}");
+            ExitCode::FAILURE
+        }
+        Err(Refused::Strict(line)) => {
+            eprintln!("{line}");
+            ExitCode::from(3)
+        }
+    }
+}
+
+/// The `--strict` line for what opening a file left out (slides that could not be read,
+/// pictures or media that could not be decoded), or `None` when nothing was.
+fn strict_failure(opened: &Value) -> Option<String> {
+    let list = |key: &str| opened.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+    let (slides, media) = (list("lostSlides"), list("damagedMedia"));
+    if slides.is_empty() && media.is_empty() {
+        return None;
+    }
+    let dropped_slides: Vec<Value> = slides.into_iter().map(|part| json!({"part": part, "reason": "couldn't be read and was left out"})).collect();
+    let missing_pictures: Vec<Value> = media.into_iter().map(|part| json!({"part": part, "reason": "couldn't be read"})).collect();
+    Some(json!({"strict": "failed", "dropped_slides": dropped_slides, "missing_pictures": missing_pictures}).to_string())
 }
 
 /// Say on stderr what a file lost on opening, so a saved copy doesn't silently miss it (#203).
@@ -304,7 +368,17 @@ fn info(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// `render` with every refusal as a message (the tests' form).
+#[cfg(test)]
 fn render(args: &[String]) -> Result<(), String> {
+    render_checked(args).map_err(|e| match e {
+        Refused::Failed(e) | Refused::Strict(e) => e,
+    })
+}
+
+/// `render`; with `--strict`, nothing is written when a slide or picture could not be read.
+fn render_checked(args: &[String]) -> Result<(), Refused> {
+    let mut strict = false;
     let mut input = None;
     let mut sample = false;
     let mut slide: Option<usize> = None;
@@ -318,6 +392,7 @@ fn render(args: &[String]) -> Result<(), String> {
         match a.as_str() {
             "--sample" => sample = true,
             "--transparent" => transparent = true,
+            "--strict" => strict = true,
             "--slide" => slide = Some(it.next().and_then(|v| v.parse().ok()).ok_or("--slide needs a number")?),
             "--all" => all = true,
             "--edit" => edit = true,
@@ -326,7 +401,7 @@ fn render(args: &[String]) -> Result<(), String> {
                 outln!("{}", help_page("render"));
                 return Ok(());
             }
-            other if other.starts_with('-') => return Err(format!("unknown option `{other}`")),
+            other if other.starts_with('-') => return Err(Refused::Failed(format!("unknown option `{other}`"))),
             other
                 if input.is_none()
                     && !sample
@@ -342,7 +417,10 @@ fn render(args: &[String]) -> Result<(), String> {
     }
     let out = out.ok_or("render needs an output path")?;
     let mut s = Session::new();
-    open(&mut s, input.as_deref(), sample)?;
+    let opened = open_reporting(&mut s, input.as_deref(), sample)?;
+    if strict && let Some(line) = strict_failure(&opened) {
+        return Err(Refused::Strict(line));
+    }
     let st = s.doc().map_err(|e| e.to_string())?;
     let n = st.doc.slides.len();
     let list = slide_indices(n, all, slide)?;
@@ -470,15 +548,36 @@ fn frame_paths(out: &str, ts: &[f64]) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
+/// `convert` with every refusal as a message (the tests' form).
+#[cfg(test)]
 fn convert(args: &[String]) -> Result<(), String> {
+    convert_checked(args).map_err(|e| match e {
+        Refused::Failed(e) | Refused::Strict(e) => e,
+    })
+}
+
+/// `convert IN OUT [--strict]`: with `--strict`, nothing is written when a slide or picture
+/// could not be read; the JSON line says which.
+fn convert_checked(args: &[String]) -> Result<(), Refused> {
     if args.first().is_some_and(|a| is_help(a)) {
         outln!("{}", help_page("convert"));
         return Ok(());
     }
-    let (Some(input), Some(out)) = (args.first(), args.get(1)) else { return Err("convert needs IN and OUT".into()) };
+    let strict = args.iter().any(|a| a == "--strict");
+    let positional: Vec<&String> = args.iter().filter(|a| a.as_str() != "--strict").collect();
+    if let Some(other) = positional.iter().find(|a| a.starts_with("--")) {
+        return Err(Refused::Failed(format!("unknown option `{other}`")));
+    }
+    let (Some(input), Some(out)) = (positional.first(), positional.get(1)) else { return Err("convert needs IN and OUT".into()) };
+    if let Some(extra) = positional.get(2) {
+        return Err(Refused::Failed(format!("unexpected argument `{extra}`")));
+    }
     let fmt = output_format(out)?;
     let mut s = Session::new();
-    open(&mut s, Some(input), false)?;
+    let opened = open_reporting(&mut s, Some(input), false)?;
+    if strict && let Some(line) = strict_failure(&opened) {
+        return Err(Refused::Strict(line));
+    }
     let r = if matches!(fmt, "png" | "jpeg") {
         s.execute("file.export", &json!({"path": out, "slide": 0}))
     } else if fmt == "gif" {
@@ -964,6 +1063,62 @@ mod tests {
         assert!(run(&args(&["--sample", "--export-params", "{}"])).is_ok());
         assert!(run(&args(&["--sample", "--export-params", r#"{"width": 64}"#])).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The sample deck saved as .pptx, then the same package with slide 2's XML nested past
+    /// the reader's limit: (whole, damaged) paths.
+    fn whole_and_damaged_decks(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("deckcraft-cli-strict-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let whole = dir.join("whole.pptx");
+        let mut s = Session::new();
+        deckcraft_engine::sample::open_sample(&mut s).unwrap();
+        s.execute("file.saveAs", &json!({"path": whole.to_string_lossy()})).unwrap();
+        let bytes = std::fs::read(&whole).unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for i in 0..zip.len() {
+            let mut part = zip.by_index(i).unwrap();
+            let name = part.name().to_string();
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut part, &mut data).unwrap();
+            if name == "ppt/slides/slide2.xml" {
+                data = format!("<p:sld xmlns:p=\"x\">{}{}</p:sld>", "<a>".repeat(5000), "</a>".repeat(5000)).into_bytes();
+            }
+            out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            std::io::Write::write_all(&mut out, &data).unwrap();
+        }
+        let damaged = dir.join("damaged.pptx");
+        std::fs::write(&damaged, out.finish().unwrap().into_inner()).unwrap();
+        (whole, damaged)
+    }
+
+    #[test]
+    fn strict_convert_writes_nothing_when_a_slide_was_left_out() {
+        let (whole, damaged) = whole_and_damaged_decks("convert");
+        let dir = whole.parent().unwrap().to_path_buf();
+        let out = dir.join("out.pdf");
+        let p = |x: &std::path::Path| x.to_string_lossy().into_owned();
+        // Without --strict the deck converts without the slide, as before.
+        convert_checked(&args(&[&p(&damaged), &p(&out)])).unwrap();
+        assert!(out.exists());
+        std::fs::remove_file(&out).unwrap();
+        match convert_checked(&args(&[&p(&damaged), &p(&out), "--strict"])) {
+            Err(Refused::Strict(line)) => {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(v["strict"], "failed");
+                assert_eq!(v["dropped_slides"].as_array().map(Vec::len), Some(1), "{v}");
+            }
+            other => panic!("not refused as strict: {:?}", other.err().map(|e| e.message().to_owned())),
+        }
+        assert!(!out.exists(), "nothing is written");
+        convert_checked(&args(&[&p(&whole), &p(&out), "--strict"])).unwrap();
+        assert!(out.exists());
+        // render --strict refuses the same way.
+        let png = dir.join("one.png");
+        assert!(matches!(render_checked(&args(&[&p(&damaged), "--strict", &p(&png)])), Err(Refused::Strict(_))));
+        assert!(!png.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
