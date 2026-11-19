@@ -72,10 +72,29 @@ pub fn known(id: &str) -> bool {
 
 pub fn enabled(app: &SlideApp, id: &str) -> bool {
     match deckcraft_engine::find_command(id) {
-        Some(c) => (c.enabled)(&app.session).is_ok(),
-        None => crate::UI_COMMANDS.iter().any(|c| c.0 == id),
+        // Its own check and the view-only lock: the ribbon greys every change the lock refuses.
+        Some(_) => app.session.why_disabled(id).is_none(),
+        None => match VIEW_ONLY_LEADS_TO.iter().find(|(ui, _)| *ui == id) {
+            Some((_, edit)) if app.session.view_only() => app.session.why_disabled(edit).is_none(),
+            _ => crate::UI_COMMANDS.iter().any(|c| c.0 == id),
+        },
     }
 }
+
+/// UI commands that only open a picker or a dialog for an edit, and the engine command that edit
+/// is: under the view-only lock they are greyed with it (`deckcraft_engine::view_only`).
+pub const VIEW_ONLY_LEADS_TO: &[(&str, &str)] = &[
+    ("app.insertPictureDialog", "insert.picture"),
+    ("app.smartArtPictureDialog", "smartArt.picture"),
+    ("app.changePictureDialog", "picture.change"),
+    ("app.insertAudioDialog", "insert.audio"),
+    ("app.insertVideoDialog", "insert.video"),
+    ("app.reuseSlidesDialog", "slide.reuse"),
+    ("app.browseThemeDialog", "design.browseTheme"),
+    ("app.compareDialog", "review.compare"),
+    ("app.pasteSpecial", "edit.pasteSpecial"),
+    ("app.replace", "text.replace"),
+];
 
 fn run(app: &mut SlideApp, id: &str, p: Value) {
     let _ = app.run(id, p);
