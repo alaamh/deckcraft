@@ -28,6 +28,7 @@ pub mod spell;
 pub mod templates;
 pub mod thesaurus;
 pub mod tools;
+pub mod view_only;
 
 use std::sync::Arc;
 
@@ -517,6 +518,9 @@ pub struct Session {
     next_loaded: u64,
     /// Compositions the application settled itself (see [`Session::composition_settles`]).
     composition_settles: u64,
+    /// The view-only lock (`file.viewOnly`, [`view_only`]): on for the rest of the session once
+    /// the host turns it on.
+    view_only: bool,
 }
 
 impl Default for Session {
@@ -551,6 +555,7 @@ impl Session {
             loaded: vec![],
             next_loaded: 0,
             composition_settles: 0,
+            view_only: false,
         }
     }
     /// Hand over a presentation read on another thread ([`cmd::file::read_presentation_file`]);
@@ -631,6 +636,23 @@ impl Session {
         format!("Presentation{}", self.untitled)
     }
 
+    /// Whether the view-only lock is on ([`view_only`]): every change to a presentation is refused.
+    pub fn view_only(&self) -> bool {
+        self.view_only
+    }
+
+    /// Turn the view-only lock on for the rest of the session ([`view_only`]). Nothing turns it off.
+    pub(crate) fn lock_view_only(&mut self) {
+        self.view_only = true;
+    }
+
+    /// Why command `id` can't run now, for greying it out: the view-only lock, then the command's
+    /// own `enabled` check. `None` when it can run (or doesn't exist).
+    pub fn why_disabled(&self, id: &str) -> Option<String> {
+        let spec = find_command(id)?;
+        spec.disabled_reason(self)
+    }
+
     /// Run command `id`. A panic inside it becomes [`EngineError::Internal`] and leaves the
     /// presentation as it was.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
@@ -641,6 +663,10 @@ impl Session {
     /// failed outer command, and committing the resulting undo entry or journal record.
     fn execute_unguarded(&mut self, id: &str, params: &Value) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;
+        // The view-only lock refuses a change before anything runs, whatever the parameters.
+        if let Some(why) = view_only::refusal(self, spec, params) {
+            return Err(EngineError::Disabled(id.into(), why.into()));
+        }
         // Any other edit (or a click, a key, undo) settles an input method's composition first.
         if self.depth == 0 && (spec.journal || spec.undoable) && !matches!(id, "text.compose" | "text.commit") {
             self.settle_composition();
@@ -676,11 +702,33 @@ impl Session {
                 if outer {
                     self.tool.vertex_kind = vertex_kind;
                 }
+                // The view-only lock refused the command's edit: say which command it was.
+                if let EngineError::Disabled(at, why) = &e
+                    && at == "edit"
+                    && self.view_only
+                {
+                    return Err(EngineError::Disabled(id.into(), why.clone()));
+                }
                 return Err(e);
             }
         };
         if let Some(st) = self.active_mut() {
             clamp_selection(st);
+        }
+        // Under the view-only lock a command that was let through must leave the presentation
+        // as it found it: one that changed it anyway is put back and refused.
+        if outer
+            && self.view_only
+            && let (Some((uid, old, sel)), Some(st)) = (&before, self.active_mut())
+            && st.uid == *uid
+            && !Arc::ptr_eq(old, &st.doc)
+        {
+            st.doc = old.clone();
+            st.selection = sel.clone();
+            st.interaction = None;
+            st.revision += 1;
+            self.tool.vertex_kind = vertex_kind;
+            return Err(EngineError::Disabled(id.into(), view_only::VIEW_ONLY.into()));
         }
         if let (Some((uid, old, sel)), Some(st)) = (before, self.active_mut())
             && st.uid == uid
@@ -725,8 +773,13 @@ impl Session {
         command_specs().iter().map(|c| c.info(self)).collect()
     }
 
-    /// Mutate the active presentation (copy-on-write) and bump the revision.
+    /// Mutate the active presentation (copy-on-write) and bump the revision. Refused under the
+    /// view-only lock ([`view_only`]): commands and the pointer tools all change a presentation
+    /// through here.
     pub fn edit<T>(&mut self, f: impl FnOnce(&mut Presentation, &mut Selection) -> Result<T>) -> Result<T> {
+        if self.view_only {
+            return Err(EngineError::Disabled("edit".into(), view_only::VIEW_ONLY.into()));
+        }
         let st = self.doc_mut()?;
         let mut doc = (*st.doc).clone();
         let mut sel = st.selection.clone();
@@ -915,3 +968,5 @@ mod soak_tests;
 mod tests;
 #[cfg(test)]
 mod tests_keys;
+#[cfg(test)]
+mod tests_view_only;

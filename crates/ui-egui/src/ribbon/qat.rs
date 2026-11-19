@@ -105,7 +105,9 @@ fn run(app: &mut SlideApp, q: &QatItem) {
 pub fn is_enabled(app: &SlideApp, id: &str) -> bool {
     match id {
         "app.home" => true,
-        "file.save" | "show.fromStart" | "review.spelling" | "app.find" => app.session.active().is_some(),
+        // Save is greyed under the view-only lock too (`deckcraft_engine::view_only`).
+        "file.save" => app.session.active().is_some() && !app.session.view_only(),
+        "show.fromStart" | "review.spelling" | "app.find" => app.session.active().is_some(),
         id => crate::ribbon::enabled(app, id),
     }
 }

@@ -517,14 +517,24 @@ impl SlideApp {
     /// As (`pptx`, `deckcraft`) is a new file named after the presentation. Once the page has the
     /// bytes, the presentation is saved and that name is its file. Returns the name, or why it
     /// wasn't saved (also shown in the status bar).
+    ///
+    /// Under the view-only lock (`deckcraft_engine::view_only`) Save is refused, and so is a Save
+    /// As under the presentation's own name: either would hand the page the presentation's file.
+    /// A Save As under a new name is a copy, as an export is.
     pub(super) fn save_to_host(&mut self, ext: Option<&str>) -> Result<String, String> {
         use deckcraft_engine::cmd::file::{format_for_path, mark_saved, save_bytes};
         let Some(d) = self.session.active() else { return Err("no presentation is open".into()) };
         let own = d.path.as_deref().and_then(|p| std::path::Path::new(p).file_name()).map(|n| n.to_string_lossy().to_string());
-        let (name, save_as) = match (ext, own) {
+        let over_own = |name: &str| own.as_deref() == Some(name) || (ext.is_none() && own.is_none());
+        let (name, save_as) = match (ext, own.clone()) {
             (None, Some(own)) => (own, false),
             (ext, _) => (format!("{}.{}", d.title(), ext.unwrap_or("deckcraft")), true),
         };
+        if self.session.view_only() && over_own(&name) {
+            let e = format!("Couldn't save {name}: {}", deckcraft_engine::view_only::VIEW_ONLY);
+            self.set_status(e.clone());
+            return Err(e);
+        }
         let saved = save_bytes(&d.doc, format_for_path(&name)).map_err(|e| e.to_string()).and_then(|bytes| {
             let host = self.services.host_save.as_mut().ok_or("no page to save to")?;
             host(&name, &bytes, save_as).map_err(|e| format!("Couldn't save {name}: {e}"))?;

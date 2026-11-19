@@ -87,6 +87,28 @@ pub fn file_len(_path: &str) -> Option<u64> {
     None
 }
 
+/// Whether paths `a` and `b` name the same file: the same path once both are resolved (links,
+/// `..`, another spelling of one folder; a file not there yet by its folder and name), or the same
+/// text where either can't be resolved. The view-only lock asks it before a Save As or an export
+/// ([`crate::view_only`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn same_file(a: &str, b: &str) -> bool {
+    use std::path::{Path, PathBuf};
+    fn resolve(p: &str) -> Option<PathBuf> {
+        let p = Path::new(p);
+        std::fs::canonicalize(p).ok().or_else(|| {
+            let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            Some(std::fs::canonicalize(dir).ok()?.join(p.file_name()?))
+        })
+    }
+    a == b || matches!((resolve(a), resolve(b)), (Some(x), Some(y)) if x == y)
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn same_file(a: &str, b: &str) -> bool {
+    a == b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
