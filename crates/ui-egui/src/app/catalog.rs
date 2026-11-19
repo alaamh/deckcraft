@@ -283,3 +283,38 @@ fn translate_labels(app: &SlideApp, states: &mut CommandStates) {
 
 /// Commands admitted while no document is open.
 pub(crate) const START_SCREEN: &[&str] = &["app.openDialog", "app.palette", "app.preferences", "app.backstage", "file.new"];
+
+/// UI commands that only open a picker or a dialog for an edit, and the engine command that edit
+/// is: under the view-only lock (`deckcraft_engine::view_only`) they are refused with it.
+pub(crate) const VIEW_ONLY_LEADS_TO: &[(&str, &str)] = &[
+    ("app.insertPictureDialog", "insert.picture"),
+    ("app.smartArtPictureDialog", "smartArt.picture"),
+    ("app.changePictureDialog", "picture.change"),
+    ("app.insertAudioDialog", "insert.audio"),
+    ("app.insertVideoDialog", "insert.video"),
+    ("app.reuseSlidesDialog", "slide.reuse"),
+    ("app.browseThemeDialog", "design.browseTheme"),
+    ("app.compareDialog", "review.compare"),
+    ("app.pasteSpecial", "edit.pasteSpecial"),
+    ("app.replace", "text.replace"),
+];
+
+/// UI commands that are not there at all under the view-only lock: the File tab (its view, with
+/// Save, Share, Open and Close), Close, Open and the command search. A view-only viewer shows the
+/// presentation and the ribbon, and no key (Alt+F, Escape out of the show, Cmd+Shift+P) brings
+/// any of these back.
+pub(crate) const VIEW_ONLY_HIDES: &[&str] = &["app.home", "app.backstage", "app.palette", "app.closePresentation", "app.openDialog"];
+
+/// Whether the view-only lock refuses command `id` (an engine id, a framework edit id or a UI
+/// command) by its kind: an engine command that changes the presentation, a UI command that only
+/// leads to one ([`VIEW_ONLY_LEADS_TO`]), or one the lock takes away ([`VIEW_ONLY_HIDES`]). A
+/// Save As or an export is refused only over the presentation's own file, when it runs.
+pub(crate) fn view_only_refuses(id: &str) -> bool {
+    use deckcraft_engine::view_only::refuses_id;
+    VIEW_ONLY_HIDES.contains(&id) || refuses_id(edit_command_of(id)) || VIEW_ONLY_LEADS_TO.iter().any(|(ui, edit)| *ui == id && refuses_id(edit))
+}
+
+/// Why UI command `id` is refused now under the view-only lock, or `None`.
+pub(crate) fn view_only_refusal(session: &Session, id: &str) -> Option<String> {
+    (session.view_only() && is_ui_command(id) && view_only_refuses(id)).then(|| format!("{id}: {}", deckcraft_engine::view_only::VIEW_ONLY))
+}

@@ -29,7 +29,10 @@ impl SlideApp {
         // The current slide by place and by id: a delete or an undo can put another slide at the same place.
         let current = |d: &deckcraft_engine::DocState| (d.uid, d.selection.slide, d.current_slide().map(|slide| slide.id));
         let before = self.session.active().map(current);
-        let r = if is_ui_command(id) {
+        let r = if let Some(why) = super::catalog::view_only_refusal(&self.session, id) {
+            // The view-only lock: a UI command it takes away, or one that only leads to an edit.
+            Err(why)
+        } else if is_ui_command(id) {
             self.run_ui(id, &params)
         } else if id == "file.save" && self.host.files().saves_to_page() && params.get("path").is_none() {
             match self.session.active() {

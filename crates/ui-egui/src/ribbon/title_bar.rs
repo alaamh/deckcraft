@@ -17,6 +17,8 @@ pub fn title_bar(app: &mut SlideApp, ui: &mut egui::Ui, _cx: &mut BodyCx<'_>) {
     let title = if dirty { Title::unsaved(text).mark(UnsavedMark::Edited) } else { Title::new(text) };
     let dark = app.ui.brightness == crate::state::Brightness::Dark;
     let mut switch_appearance = false;
+    // No command search under the view-only lock (`app::catalog::VIEW_ONLY_HIDES`).
+    let search = !app.session.view_only();
     // The bar under the OS frame still carries the document's title, centred.
     TitleBar::new().title_when_native().show_titled(
         ui,
@@ -32,7 +34,9 @@ pub fn title_bar(app: &mut SlideApp, ui: &mut egui::Ui, _cx: &mut BodyCx<'_>) {
                 .icon_only()
                 .show(ui);
             Button::command(CommandRef::new("show.fromCurrent")).label(tl!("  Present  ").trim()).variant(Variant::PRIMARY).show(ui);
-            IconButton::command(Icon::Search.id(), "app.palette").label(tl!("Search commands")).show(ui);
+            if search {
+                IconButton::command(Icon::Search.id(), "app.palette").label(tl!("Search commands")).show(ui);
+            }
         },
     );
     if switch_appearance {

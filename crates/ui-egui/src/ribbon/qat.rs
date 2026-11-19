@@ -131,15 +131,21 @@ fn known(id: &str) -> bool {
     deckcraft_engine::find_command(id).is_some() || crate::app::catalog::is_ui_command(id)
 }
 
+/// Its own check and the view-only lock: the toolbar greys every change the lock refuses.
 fn enabled(app: &SlideApp, id: &str) -> bool {
-    deckcraft_engine::find_command(id).map_or_else(|| crate::app::catalog::is_ui_command(id), |command| (command.enabled)(&app.session).is_ok())
+    match deckcraft_engine::find_command(id) {
+        Some(_) => app.session.why_disabled(id).is_none(),
+        None => crate::app::catalog::is_ui_command(id) && crate::app::catalog::view_only_refusal(&app.session, id).is_none(),
+    }
 }
 
 /// Whether a Quick Access Toolbar item can be run right now.
 pub fn is_enabled(app: &SlideApp, id: &str) -> bool {
     match id {
         "app.home" => true,
-        "file.save" | "show.fromStart" | "review.spelling" | "app.find" => app.session.active().is_some(),
+        // Save is greyed under the view-only lock too (`deckcraft_engine::view_only`).
+        "file.save" => app.session.active().is_some() && !app.session.view_only(),
+        "show.fromStart" | "review.spelling" | "app.find" => app.session.active().is_some(),
         id => enabled(app, id),
     }
 }
