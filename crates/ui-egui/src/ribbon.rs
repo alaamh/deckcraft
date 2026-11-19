@@ -121,7 +121,9 @@ struct TabEntry {
 
 // PLAN: plan error: RibbonTab fields are private; tab entries own static keys, labels and contextual roles for both consumers.
 fn tab_entries(app: &SlideApp) -> Vec<TabEntry> {
-    std::iter::once(TabEntry { key: TabKey::File, label: "File", contextual: false })
+    // No File tab under the view-only lock (`app::catalog::VIEW_ONLY_HIDES`).
+    let file = (!app.session.view_only()).then_some(TabEntry { key: TabKey::File, label: "File", contextual: false });
+    file.into_iter()
         .chain(TABS.into_iter().map(|id| TabEntry { key: TabKey::Tab(id), label: tab_label(id), contextual: false }))
         .chain(contextual(app).into_iter().map(|id| TabEntry { key: TabKey::Tab(id), label: tab_label(id), contextual: true }))
         .collect()

@@ -483,7 +483,11 @@ impl SlideApp {
     /// file. The first presentation that opens takes the place of the empty one host mode started
     /// with ([`Self::start_for_host`]), if that one is still open, untitled and unchanged; later
     /// files open beside the others.
-    pub fn open_from_host(&mut self, name: Option<&str>, bytes: &[u8]) {
+    ///
+    /// `Ok` once the file is the presentation shown; `Err` with the reason when it did not open,
+    /// so the page can say "could not open" instead of leaving what it showed before (the web
+    /// host's `deckcraft:opened` and `deckcraft:failed`).
+    pub fn open_from_host(&mut self, name: Option<&str>, bytes: &[u8]) -> Result<(), String> {
         let blank = self.host_start.filter(|&uid| self.session.documents().iter().any(|d| d.uid == uid && d.path.is_none() && !d.is_dirty()));
         let before = self.session.documents().len();
         let shown = name.unwrap_or("Presentation");
@@ -495,12 +499,13 @@ impl SlideApp {
             let token = self.session.stage_loaded(f);
             self.session.execute("file.adopt", &json!({"path": shown, "token": token}))
         });
-        if let Err(e) = opened {
-            self.notify(e.to_string());
+        let refused = opened.err().map(|e| e.to_string());
+        if let Some(e) = &refused {
+            self.notify(e.clone());
         }
         self.drain_requests();
         if self.session.documents().len() <= before {
-            return;
+            return Err(refused.unwrap_or_else(|| format!("{shown} did not open")));
         }
         self.host_start = None;
         if let Some(opened) = self.session.active().map(|d| d.uid)
@@ -511,6 +516,7 @@ impl SlideApp {
                 self.session.set_active(i);
             }
         }
+        Ok(())
     }
 
     /// Host mode (`?host=parent`) starts with an empty presentation instead of the sample, for
@@ -815,9 +821,17 @@ impl SlideApp {
     }
 
     /// Saves the named document without changing which document the user is viewing.
+    ///
+    /// Under the view-only lock (`deckcraft_engine::view_only`) Save is refused: it would write the
+    /// presentation's own file, or hand it to the page that keeps the files.
     pub(crate) fn save_document(&mut self, uid: u64) -> SaveOutcome {
         if self.document_save_pending(uid) {
             return SaveOutcome::Pending;
+        }
+        if self.session.view_only() {
+            let outcome = self.file_failure(format!("Couldn't save: {}", deckcraft_engine::view_only::VIEW_ONLY));
+            self.save_settled(uid, outcome.clone());
+            return outcome;
         }
         let Some(d) = self.session.documents().iter().find(|d| d.uid == uid) else {
             let outcome = SaveOutcome::Failed("the presentation is closed".into());
@@ -891,6 +905,9 @@ impl SlideApp {
         if files.is_empty() {
             return self.file_failure("There are no slides to export".into());
         }
+        if let Some(name) = self.view_only_overwrites(uid, &files, snapshot.is_some() && !save_as) {
+            return self.file_failure(format!("Couldn't save {name}: {}", deckcraft_engine::view_only::VIEW_ONLY));
+        }
         let browser = self.host.files().browser_saves();
         let batch = Rc::new(RefCell::new(SaveBatch {
             uid,
@@ -943,11 +960,43 @@ impl SlideApp {
         }
     }
 
+    /// Under the view-only lock (`deckcraft_engine::view_only`), the file a save would write over
+    /// the presentation's own: a Save of it (`plain_save`), or a Save As or export named as its
+    /// file, which the page that keeps the files would store in its place. `None` when the lock is
+    /// off or the files are copies under other names.
+    fn view_only_overwrites(&self, uid: u64, files: &[(String, Vec<u8>)], plain_save: bool) -> Option<String> {
+        if !self.session.view_only() {
+            return None;
+        }
+        let doc = self.session.documents().iter().find(|d| d.uid == uid);
+        let own = doc.and_then(|d| d.path.as_deref()).and_then(|p| Path::new(p).file_name()).map(|n| n.to_string_lossy().into_owned());
+        let first = files.first().map(|(name, _)| name.clone()).unwrap_or_default();
+        if plain_save {
+            return Some(own.unwrap_or(first));
+        }
+        files.iter().map(|(name, _)| name).find(|name| own.as_deref() == Some(name.as_str())).cloned()
+    }
+
+    /// Under the view-only lock, whether the file a picker chose is the presentation's own.
+    fn view_only_picked_own(&self, uid: u64, path: &Path) -> bool {
+        self.session.view_only()
+            && self
+                .session
+                .documents()
+                .iter()
+                .find(|d| d.uid == uid)
+                .and_then(|d| d.path.as_deref())
+                .is_some_and(|own| deckcraft_engine::io::same_file(&path.to_string_lossy(), own))
+    }
+
     fn finish_save(&mut self, transfer: SaveTransfer, picked: Picked) {
         let uid = transfer.batch.borrow().uid;
         let name = transfer.files.first().map(|(name, _)| name.as_str()).unwrap_or("Presentation");
         let records = picked.records_file();
         let outcome = match picked {
+            Picked::Saved { path, .. } if transfer.write_on_answer && self.view_only_picked_own(uid, &path) => {
+                self.file_failure(format!("Couldn't save {}: {}", path.display(), deckcraft_engine::view_only::VIEW_ONLY))
+            }
             Picked::Saved { path, .. } => {
                 let result = self.write_saved_files(&transfer, &path).and_then(|()| {
                     if records && let Some(snapshot) = transfer.snapshot.as_ref() {

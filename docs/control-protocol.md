@@ -85,3 +85,26 @@ its group path; text actions also identify the paragraph/run and run text, plus 
 for table text. Actions report their `event` (`click`, `hover`, `textLink`, or `textHover`),
 `type`, `target`, and full `hyperlink`. Inspection never runs an action. A slide without actions
 returns `"actions": []`.
+
+## The view-only lock
+
+A host that shows a presentation to someone who may only read it runs the `file.viewOnly`
+engine command once, after the presentation opened (through `engine.execute`, or
+`window.deckcraft.execute("file.viewOnly", {})` in the web build):
+
+```json
+{"id": 3, "method": "engine.execute", "params": {"command": "file.viewOnly", "params": {}}}
+```
+
+It answers `{"viewOnly": true}`. From then on every command that changes a presentation is
+refused with the reason "the presentation is view only",
+as are typing, paste, dropped files, pointer drags, undo and redo of earlier edits, Save, and a
+Save As or export over the presentation's own file; the ribbon greys those commands and stays
+on screen. Reading, selecting, copying, find, moving between slides, zoom, the slide show,
+printing, exporting and a Save As under a new name still work. `engine.commands` reports each
+refused command with `enabled: false` and that reason.
+
+Nothing lifts the lock: there is no command that turns it off (`{"on": false}` is refused),
+nothing in a file is read for it, and it covers every presentation the session opens after it.
+A host that wants an editor starts a new session (a new page load) without it. The engine side
+is `crates/engine/src/view_only.rs`.

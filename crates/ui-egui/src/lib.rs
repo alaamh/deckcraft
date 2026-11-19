@@ -292,3 +292,5 @@ mod thumb_source_tests;
 mod ui_soak_tests;
 #[cfg(test)]
 mod units_tests;
+#[cfg(test)]
+mod view_only_tests;

@@ -73,7 +73,27 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "file.recovery.discard", "Discard Recovered Presentations", [], None, "{uid?: one entry (else all)}", always, recovery_discard),
         cmd!(noundo "file.revert", "Revert", [], None, "{}", has_doc, revert),
         cmd!(noundo "window.next", "Next Window", ["Window"], Some("Cmd+`"), "{index?}", has_doc, next_window),
+        cmd!(
+            noundo "file.viewOnly",
+            "View Only",
+            [],
+            None,
+            "{} → {viewOnly: true}: from now on every change to a presentation is refused, for every presentation of this session; nothing turns it off (a host that wants an editor starts a new session)",
+            always,
+            view_only
+        ),
     ]
+}
+
+/// `file.viewOnly`: the host's view-only lock ([`crate::view_only`]). It only turns it on: asked
+/// to turn it off, it says no and the lock stays.
+fn view_only(s: &mut Session, p: &Value) -> Result<Value> {
+    let lift = p.as_object().is_some_and(|o| o.iter().any(|(k, v)| k != "on" || v != &Value::Bool(true)));
+    if lift {
+        return Err(bad("file.viewOnly", "the view-only lock takes no parameters and can't be lifted in this session"));
+    }
+    s.lock_view_only();
+    Ok(json!({"viewOnly": true}))
 }
 
 fn theme_named(name: &str) -> Option<deckcraft_model::Theme> {
