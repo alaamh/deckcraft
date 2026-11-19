@@ -94,8 +94,29 @@ impl Session {
         None
     }
 
-    /// Feed a pointer event to the active tool. Returns what happened (for agents).
+    /// Feed a pointer event to the active tool. Returns what happened (for agents). Under the
+    /// view-only lock ([`crate::view_only`]) a press still selects, and anything a gesture would
+    /// change is put back and refused.
     pub fn pointer(&mut self, ev: PointerEvent) -> Result<Value> {
+        if !self.view_only() {
+            return self.tool_pointer(ev);
+        }
+        let before = self.active().map(|d| (d.uid, d.doc.clone()));
+        let r = self.tool_pointer(ev);
+        if let (Some((uid, old)), Some(st)) = (before, self.active_mut())
+            && st.uid == uid
+            && !Arc::ptr_eq(&old, &st.doc)
+        {
+            st.doc = old;
+            st.interaction = None;
+            st.revision += 1;
+            return Err(crate::EngineError::Disabled("pointer".into(), crate::view_only::VIEW_ONLY.into()));
+        }
+        r
+    }
+
+    /// [`Session::pointer`] without the view-only check.
+    fn tool_pointer(&mut self, ev: PointerEvent) -> Result<Value> {
         let tol = if ev.tol > 0.0 { ev.tol } else { 4.0 };
         let p = Point::new(ev.x, ev.y);
         self.tool.pressure = ev.pressure.filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 1.0));

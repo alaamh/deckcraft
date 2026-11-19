@@ -506,6 +506,8 @@ mod inbox_tests;
 
 #[cfg(test)]
 mod host_save_tests;
+#[cfg(test)]
+mod view_only_tests;
 
 #[cfg(test)]
 mod tests;

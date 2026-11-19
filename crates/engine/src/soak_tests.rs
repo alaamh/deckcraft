@@ -177,3 +177,71 @@ fn undo_stack_stays_bounded_and_drains() {
     assert_eq!(undone, limit);
     assert!(s.doc().unwrap().doc.validate().is_empty());
 }
+
+/// The view-only lock (`file.viewOnly`) under the soak: thousands of random commands with
+/// plausible parameters, and random pointer gestures and keys, over a big locked deck. Not one
+/// of them may change the presentation, and reading must still get through.
+fn view_only_soak(seed: u64, steps: usize) {
+    use crate::{Mods, PointerEvent, PointerKind};
+    let mut s = Session::new();
+    sample::open_sample(&mut s).unwrap();
+    for i in 0..s.doc().unwrap().doc.slides.len() {
+        let _ = s.execute("slide.duplicate", &json!({"index": i}));
+    }
+    // An edit to undo and one to redo.
+    s.execute("slide.new", &json!({})).unwrap();
+    s.execute("slide.new", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("file.viewOnly", &json!({})).unwrap();
+    let start = doc(&s);
+    let ids: Vec<&'static str> = command_specs().iter().map(|c| c.id).filter(|id| !skipped(id)).collect();
+    let keys = ["Delete", "Backspace", "Enter", "Tab", "ArrowLeft", "ArrowRight", "a", "PageDown", "Home", "Escape"];
+    let mut r = Rng(seed | 1);
+    let mut log: VecDeque<String> = VecDeque::new();
+    let mut ran = 0usize;
+    for step in 0..steps {
+        let what = match r.below(8) {
+            0 => {
+                let kinds = [PointerKind::Down, PointerKind::Drag, PointerKind::Up, PointerKind::DoubleClick, PointerKind::TripleClick];
+                let kind = *r.pick(&kinds).unwrap();
+                let (x, y) = (r.f(0.0, 960.0), r.f(0.0, 540.0));
+                let _ = s.pointer(PointerEvent { kind, x, y, mods: Mods::default(), tol: 4.0, pressure: None });
+                format!("pointer {kind:?} {x:.0},{y:.0}")
+            }
+            1 => {
+                let key = *r.pick(&keys).unwrap();
+                let mods = Mods { shift: r.below(3) == 0, alt: false, cmd: r.below(4) == 0 };
+                let _ = s.key(key, mods);
+                let _ = s.type_text("Soak");
+                format!("key {key} {mods:?}, type")
+            }
+            _ => {
+                let id = *r.pick(&ids).unwrap();
+                let p = params(&mut r, &s);
+                let res = s.execute(id, &p);
+                if let Err(EngineError::Internal(..)) = &res {
+                    panic!("command panicked (caught by the guard): {res:?}; seed {seed} step {step}; {id} {p}");
+                }
+                if res.is_ok() {
+                    ran += 1;
+                }
+                format!("{id} {p}")
+            }
+        };
+        log.push_back(what);
+        if log.len() > 20 {
+            log.pop_front();
+        }
+        assert!(s.documents().len() == 1, "seed {seed} step {step}: a presentation opened or closed; {log:?}");
+        assert!(doc(&s) == start, "seed {seed} step {step}: the locked presentation changed; last steps:\n{}", Vec::from(log.clone()).join("\n"));
+    }
+    // Reading, selecting and moving between slides still got through.
+    assert!(ran * 20 >= steps, "only {ran} of {steps} steps ran; seed {seed}");
+}
+
+#[test]
+fn view_only_soak_changes_nothing() {
+    for seed in [3, 0x0005_1DE5, 99] {
+        view_only_soak(seed, steps(600));
+    }
+}

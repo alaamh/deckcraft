@@ -92,16 +92,25 @@ impl CommandSpec {
         })
     }
 
+    /// Why the command can't run now: the view-only lock ([`crate::view_only`]), then its own
+    /// `enabled` check. `None` when it can run.
+    pub fn disabled_reason(&self, s: &Session) -> Option<String> {
+        if let Some(why) = crate::view_only::refusal(s, self, &Value::Null) {
+            return Some(why.to_string());
+        }
+        (self.enabled)(s).err()
+    }
+
     pub fn info(&self, s: &Session) -> CommandInfo {
-        let e = (self.enabled)(s);
+        let e = self.disabled_reason(s);
         CommandInfo {
             id: self.id,
             label: self.label,
             menu: self.menu.to_vec(),
             shortcut: self.shortcut,
             params: self.params,
-            enabled: e.is_ok(),
-            disabled_reason: e.err(),
+            enabled: e.is_none(),
+            disabled_reason: e,
         }
     }
 }
