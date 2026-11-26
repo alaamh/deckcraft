@@ -1,7 +1,7 @@
 use super::opts::{RenderOpts, SlideFields};
 use super::raster::{Image, MAX_SIDE};
 use super::renderer::{Frame, RENDERER, Renderer};
-use super::{Affine, Ctx, PathMorph, Presentation, Rect, RenderContext, Shape, ShapeId, Slide, TextMorph, resolve};
+use super::{Affine, Canvas, Ctx, PathMorph, Presentation, Rect, Shape, ShapeId, Slide, TextMorph, resolve};
 
 static PANICS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -118,6 +118,22 @@ pub fn render_slide_part(pres: &Presentation, index: usize, part: SlidePart, opt
     }
 }
 
+/// Slide `index` recorded as drawing calls ([`Recording`](super::canvas::Recording)) in the pixel
+/// space `opts` gives, for a vector back end such as the PDF export. `None` for a slide that does
+/// not exist or whose drawing panicked (logged).
+pub fn record_slide(pres: &Presentation, index: usize, opts: &RenderOpts) -> Option<super::canvas::Recording> {
+    let slide = pres.slides.get(index)?;
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| RENDERER.with(|r| r.borrow_mut().record_slide(pres, slide, index, opts)))) {
+        Ok(recording) => Some(recording),
+        Err(_) => {
+            log::error!("recording slide {index} panicked; drawing it as pixels");
+            note_panic();
+            RENDERER.with(|r| *r.borrow_mut() = Renderer::default());
+            None
+        }
+    }
+}
+
 /// Render a frame between slides `old` and `new` (indices into `pres.slides`), e.g. of Morph: the
 /// backdrop (background, master and layout graphics) of `old` cross-fading into that of `new` by
 /// `mix` (0..1), then `shapes` in order, each resolved against the slide it comes from (`true`:
@@ -198,7 +214,7 @@ pub fn render_shapes(pres: &Presentation, slide: &Slide, ids: &[ShapeId], scale:
     }
     let w = (b.width() * fit).ceil().clamp(1.0, 2048.0) as u16;
     let h = (b.height() * fit).ceil().clamp(1.0, 2048.0) as u16;
-    let mut ctx = RenderContext::new_with(w, h, vello_cpu::RenderSettings { num_threads: 0, ..Default::default() });
+    let mut ctx = Canvas::new_with(w, h, vello_cpu::RenderSettings { num_threads: 0, ..Default::default() });
     let opts = RenderOpts { scale: fit, ..Default::default() };
     let f = Frame { pres, opts: &opts, fields: SlideFields::new(1, String::new(), &opts) };
     let view = Affine::scale(fit) * Affine::translate(-b.origin().to_vec2());
@@ -219,7 +235,7 @@ pub fn render_shape(pres: &Presentation, slide: &Slide, id: ShapeId, scale: f64)
     let b = x.bounds().inflate(8.0, 8.0);
     let w = (b.width() * scale).ceil().clamp(1.0, MAX_SIDE as f64) as u16;
     let h = (b.height() * scale).ceil().clamp(1.0, MAX_SIDE as f64) as u16;
-    let mut ctx = RenderContext::new_with(w, h, vello_cpu::RenderSettings { num_threads: 0, ..Default::default() });
+    let mut ctx = Canvas::new_with(w, h, vello_cpu::RenderSettings { num_threads: 0, ..Default::default() });
     let opts = RenderOpts { scale, ..Default::default() };
     let f = Frame { pres, opts: &opts, fields: SlideFields::new(1, String::new(), &opts) };
     let view = Affine::scale(scale) * Affine::translate(-b.origin().to_vec2());
