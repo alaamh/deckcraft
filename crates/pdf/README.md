@@ -18,6 +18,18 @@ in page/surface cleanup while unwinding and permanently poisons a document after
 failure, so a retained writer cannot serialize it. Successful serialization paths are
 unchanged. Native unwind guards cannot catch WASM aborts or process-wide allocation failures.
 
+## Pictures in the exported PDF
+
+Slide artwork is replayed as PDF drawing (`src/vector.rs`). A photo the slide shows whole is
+stored as the file's own JPEG, without the segments that describe it rather than draw it:
+EXIF and XMP (APP1), IPTC (APP13), comments and the other application segments are left out,
+so the camera, place and time do not go into the PDF; JFIF, the colour profile and Adobe's
+colour transform stay. A picture the slide shows only part of (a crop, a clip, the slide's
+edge) is stored as the pixels shown, so what the crop hides does not go into the PDF either.
+A PNG is stored from its pixels. What a PDF cannot draw (blurred effects and the like) is drawn
+as pieces of pixels, each at most 4 million pixels and all of one export's at most 32 million;
+past that each slide's pieces are drawn at a lower resolution, together within one piece's pixels.
+
 ## Building and validation
 
 Rust 1.95 or newer is required. The workspace pins `craft-pdf` 0.1.0 and its Krilla 0.8.2
