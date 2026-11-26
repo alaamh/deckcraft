@@ -116,6 +116,10 @@ fn palette_items(session: &deckcraft_engine::Session, q: &str) -> Vec<(String, S
 /// ⇧⌘P: search every command by name and run it.
 pub fn palette(app: &mut SlideApp, ctx: &egui::Context) {
     let Some((mut query, mut sel)) = app.palette.take() else { return };
+    // No command search under the view-only lock, whatever opened it (`ribbon::VIEW_ONLY_HIDES`).
+    if app.session.view_only() {
+        return;
+    }
     let t = Tokens::get(ctx);
     let mut close = false;
     let mut run: Option<String> = None;

@@ -3,6 +3,8 @@
 //! (storytold/craft-libs), the same contract as the other Craft apps' bridges, with the
 //! `deckcraft:` prefix. This module is DeckCraft's part of it.
 //!
+//! - `?host=frame&origin=<origin>` (an `<iframe>` on a page of another origin, `crate::frame`)
+//!   talks to that parent only, at that origin only.
 //! - `?host=parent` (an `<iframe>`) talks to the same-origin parent over `postMessage`;
 //!   `data-host="page"` on the canvas (the page's own document, no iframe) uses DOM
 //!   `CustomEvent`s on the canvas instead. `?host=parent` wins when both are present. With no
@@ -26,8 +28,11 @@
 //!     now that file; the next Save sends its name with `false`.
 //!   - Export (PDF, pictures, outline, GIF, handouts, a Save As type that isn't a presentation)
 //!     and Print: `false`. They are copies; the presentation's file stays the same.
+//! - `deckcraft:opened` (to the host): `{ name }` once a file the host sent is the presentation
+//!   shown; `deckcraft:failed` `{ error, open: true }` when it did not open (2 GiB or larger, not
+//!   a presentation), and what was shown before stays.
 //! - `deckcraft:dirty` whenever unsaved changes appear or go away, `deckcraft:failed` when the
-//!   app couldn't start or refused a file of 2 GiB or larger.
+//!   app couldn't start.
 //!
 //! In host mode the app starts with an empty presentation instead of the sample, which gives way to
 //! the first file the host sends; the host guards leaving the page, and `?author=` names the user
@@ -57,6 +62,8 @@ const MAX_AUTHOR_CHARS: usize = 256;
 #[derive(Clone)]
 pub struct Bridge {
     host: Rc<Host>,
+    /// Where page-mode messages go (and, framed by another origin, are carried from).
+    canvas: web_sys::HtmlCanvasElement,
     /// Files the host sent (the name, if it sent one), waiting for the next frame.
     opened: Rc<RefCell<Vec<(Option<String>, Vec<u8>)>>>,
 }
@@ -66,12 +73,16 @@ impl Bridge {
     /// `data-host="page"` on the canvas, an unframed `?host=parent` page (it stays the normal app
     /// with downloads), or a parent on another origin.
     pub fn detect(canvas: &web_sys::HtmlCanvasElement) -> Option<Self> {
+        // A parent on another origin, named in the URL: page mode, carried to it (`frame`).
+        if let Some(origin) = crate::frame::connect(APP, canvas) {
+            log::info!("hosted by a framing page at {origin}");
+        }
         let host = Host::connect(APP, canvas)?;
         // An opaque origin (a file:// page in some browsers) can't be a postMessage target.
         if host.mode() == craft_web_host::Mode::Parent && web_sys::window()?.location().origin().ok()? == "null" {
             return None;
         }
-        Some(Self { host: Rc::new(host), opened: Rc::default() })
+        Some(Self { host: Rc::new(host), canvas: canvas.clone(), opened: Rc::default() })
     }
 
     /// Hand saved and exported files to the host instead of downloading them, and hear the files
@@ -110,7 +121,11 @@ impl Bridge {
     pub fn open_files(&self, app: &mut SlideApp) {
         let opened = std::mem::take(&mut *self.opened.borrow_mut());
         for (name, bytes) in opened {
-            app.open_from_host(name.as_deref(), &bytes);
+            let shown = name.clone().unwrap_or_default();
+            match app.open_from_host(name.as_deref(), &bytes) {
+                Ok(()) => self.post_opened(&shown),
+                Err(e) => self.post_open_failed(&e),
+            }
         }
     }
 
@@ -118,6 +133,16 @@ impl Bridge {
     /// repeat a state it already reported).
     pub fn report_dirty(&self, app: &SlideApp) {
         self.host.post_dirty(app.session.documents().iter().any(|d| d.is_dirty()));
+    }
+
+    /// The file the host sent is the presentation shown.
+    fn post_opened(&self, name: &str) {
+        crate::frame::post(APP, self.host.mode(), &self.canvas, "opened", &[("name", name.into())]);
+    }
+
+    /// The file the host sent did not open; what was shown before stays.
+    fn post_open_failed(&self, error: &str) {
+        crate::frame::post(APP, self.host.mode(), &self.canvas, "failed", &[("error", error.into()), ("open", true.into())]);
     }
 
     fn post_save(&self, path: &str, bytes: &[u8], save_as: bool) -> Result<(), String> {

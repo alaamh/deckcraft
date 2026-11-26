@@ -171,7 +171,7 @@ fn save_and_a_save_as_under_its_own_name_never_reach_the_page() {
     let mut s = Session::with_new();
     s.execute("slide.new", &json!({})).unwrap();
     let pptx = deckcraft_engine::cmd::file::save_bytes(&s.doc().unwrap().doc, "pptx").unwrap();
-    app.open_from_host(Some("Lecture 3.pptx"), &pptx);
+    app.open_from_host(Some("Lecture 3.pptx"), &pptx).unwrap();
     app.run("file.viewOnly", json!({})).unwrap();
     // Ctrl+S, the Save command, and a Save As as PowerPoint, which is the same name.
     app.save();
@@ -182,4 +182,66 @@ fn save_and_a_save_as_under_its_own_name_never_reach_the_page() {
     app.save_as_dialog("deckcraft");
     assert_eq!(*got.borrow(), vec![("Lecture 3.deckcraft".to_string(), true)]);
     assert!(app.run("slide.new", json!({})).is_err(), "still view only after the copy");
+}
+
+/// UPS-12 (Ask AI): under the lock there is no File tab, no command search and no Close or Open,
+/// and no key brings them back: not Alt+F, not the palette's Cmd+Shift+P, not Escape out of the
+/// reading view the host may leave it in.
+#[test]
+fn the_file_tab_and_the_command_search_are_not_there_and_no_key_brings_them_back() {
+    let mut h = harness(locked_app(Services::default()));
+    let gone = |h: &egui_kittest::Harness<'static, SlideApp>| {
+        assert!(h.query_all_by_label("File").next().is_none(), "the File tab is drawn");
+        assert!(h.query_all_by_label_contains("Search commands").next().is_none(), "the command search is drawn");
+        assert!(h.state().backstage.is_none(), "the File tab's view is open");
+        assert!(h.state().palette.is_none(), "the command search is open");
+    };
+    gone(&h);
+    for id in crate::ribbon::VIEW_ONLY_HIDES {
+        assert!(!ribbon::enabled(h.state(), id), "{id} is offered");
+        assert!(h.state_mut().run(id, json!({})).is_err(), "{id} ran");
+        h.run_steps(2);
+        gone(&h);
+    }
+    h.key_press_modifiers(egui::Modifiers::ALT, egui::Key::F);
+    h.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::P);
+    h.run_steps(2);
+    gone(&h);
+    // The reading view, then Escape back to the slides: the ribbon, still without them.
+    h.state_mut().run("view.reading", json!({})).unwrap();
+    h.run_steps(2);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().show.is_none(), "Escape leaves the reading view");
+    gone(&h);
+    // Even a File view opened from inside goes away.
+    h.state_mut().backstage = Some(crate::backstage::Backstage::new(crate::backstage::Page::Home, h.state().docs_key()));
+    h.run_steps(2);
+    gone(&h);
+}
+
+/// The same app unlocked has both, so their absence is the lock's.
+#[test]
+fn unlocked_the_file_tab_and_the_command_search_are_there() {
+    let mut s = Session::new();
+    deckcraft_engine::sample::open_sample(&mut s).unwrap();
+    let h = harness(SlideApp::new(s, Services::default()));
+    assert!(h.query_all_by_label("File").next().is_some());
+    assert!(h.query_all_by_label_contains("Search commands").next().is_some());
+}
+
+/// UPS-14 (Ask AI): the page hears whether its file opened. A presentation is `Ok`, bytes that
+/// are no presentation at all are an `Err`, and the presentation shown before stays.
+#[test]
+fn a_file_from_the_page_says_whether_it_opened() {
+    let mut app = SlideApp::new(Session::new(), Services::default());
+    app.start_for_host().unwrap();
+    let mut s = Session::with_new();
+    s.execute("slide.new", &json!({})).unwrap();
+    let pptx = deckcraft_engine::cmd::file::save_bytes(&s.doc().unwrap().doc, "pptx").unwrap();
+    assert_eq!(app.open_from_host(Some("deck.pptx"), &pptx), Ok(()));
+    let shown = app.session.active().unwrap().uid;
+    let refused = app.open_from_host(Some("junk.pptx"), b"PK\x03\x04 not a presentation");
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(app.session.active().unwrap().uid, shown, "the presentation shown before stays");
 }
