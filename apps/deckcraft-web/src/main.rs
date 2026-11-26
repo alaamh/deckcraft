@@ -17,12 +17,15 @@
 //! empty presentation instead of the sample deck; `?show` starts the slide show.
 //! `?host=parent` (inside an `<iframe>`) talks to a same-origin parent page instead: it sends the
 //! presentation to open and stores what DeckCraft saves (`host`), and `&author=` names the user
-//! for comments.
+//! for comments. `?host=frame&origin=<origin>` does the same for a parent on another origin,
+//! which is heard and answered only at that origin (`frame`).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
 #[cfg(any(target_arch = "wasm32", test))]
 mod api;
+#[cfg(any(target_arch = "wasm32", test))]
+mod frame;
 #[cfg(target_arch = "wasm32")]
 mod host;
 #[cfg(target_arch = "wasm32")]

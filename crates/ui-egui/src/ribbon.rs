@@ -74,11 +74,24 @@ pub fn enabled(app: &SlideApp, id: &str) -> bool {
     match deckcraft_engine::find_command(id) {
         // Its own check and the view-only lock: the ribbon greys every change the lock refuses.
         Some(_) => app.session.why_disabled(id).is_none(),
+        None if app.session.view_only() && VIEW_ONLY_HIDES.contains(&id) => false,
         None => match VIEW_ONLY_LEADS_TO.iter().find(|(ui, _)| *ui == id) {
             Some((_, edit)) if app.session.view_only() => app.session.why_disabled(edit).is_none(),
             _ => crate::UI_COMMANDS.iter().any(|c| c.0 == id),
         },
     }
+}
+
+/// UI commands that are not there at all under the view-only lock: the File tab (its Backstage
+/// view, with Save, Share, Open and Close), Close, Open and the command search. A view-only
+/// viewer shows the presentation and the ribbon, and no key (Alt+F, Escape out of the show,
+/// Cmd+Shift+P) brings any of these back (FINDINGS UPS-12 in Ask AI).
+pub const VIEW_ONLY_HIDES: &[&str] = &["app.home", "app.backstage", "app.palette", "app.closePresentation", "app.openDialog"];
+
+/// Why UI command `id` is refused now: the view-only lock takes the File tab and the command
+/// search away ([`VIEW_ONLY_HIDES`]).
+pub fn hidden_by_view_only(app: &SlideApp, id: &str) -> Option<String> {
+    (app.session.view_only() && VIEW_ONLY_HIDES.contains(&id)).then(|| format!("{id}: {}", deckcraft_engine::view_only::VIEW_ONLY))
 }
 
 /// UI commands that only open a picker or a dialog for an edit, and the engine command that edit
@@ -159,7 +172,8 @@ pub fn show(app: &mut SlideApp, ui: &mut Ui) {
         // PowerPoint.
         let mut x = rect.min.x + 12.0;
         let y = rect.min.y + 2.0;
-        {
+        // Not under the view-only lock (VIEW_ONLY_HIDES).
+        if !app.session.view_only() {
             let w = ui.fonts_mut(|f| f.layout_no_wrap("File".to_string(), theme::font(13.0), t.text).size().x) + 18.0;
             let r = Rect::from_min_size(pos2(x, y), vec2(w, 24.0));
             let resp = ui.interact(r, ui.scope_id().with("tab_file"), Sense::click());
