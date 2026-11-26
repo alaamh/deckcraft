@@ -5,7 +5,7 @@ use super::*;
 /// line belongs to; `path` itself when `None`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stroke(
-    ctx: &mut RenderContext,
+    ctx: &mut Canvas,
     rctx: &Ctx,
     line: &Line,
     ph: Option<Rgba>,
@@ -359,7 +359,7 @@ pub(crate) fn trim_ends(path: &BezPath, start: f64, end: f64) -> BezPath {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn arrowheads(ctx: &mut RenderContext, rctx: &Ctx, line: &Line, ph: Option<Rgba>, geo: &Geometry, rel: Affine, m: Affine, lw: f64) {
+pub(crate) fn arrowheads(ctx: &mut Canvas, rctx: &Ctx, line: &Line, ph: Option<Rgba>, geo: &Geometry, rel: Affine, m: Affine, lw: f64) {
     let Some(sp) = geo.paths.iter().find(|p| p.stroke) else { return };
     let Some(((a, a2), (b, b2))) = end_points(&sp.path) else { return };
     // The outline's ends in the space the arrowheads are sized and drawn in.
@@ -377,7 +377,7 @@ pub(crate) fn arrowheads(ctx: &mut RenderContext, rctx: &Ctx, line: &Line, ph: O
         }
         _ => None,
     };
-    let set_paint = |ctx: &mut RenderContext| match &grad {
+    let set_paint = |ctx: &mut Canvas| match &grad {
         Some(g) => ctx.set_paint(g.clone()),
         None => ctx.set_paint(color(col, 1.0)),
     };
