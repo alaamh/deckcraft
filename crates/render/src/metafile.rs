@@ -7,6 +7,7 @@
 //! fonts mapped as bullets map them, and the file's own advances (the dx array) placing each
 //! character.
 
+use crate::canvas::Canvas;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use craft_metafile::{Cap, HAlign, Item, Join, LineStyle, PlacedClip, PlacedItem,
 use deckcraft_fonts::{FontDb, FontFace};
 use kurbo::{Affine, BezPath, Rect, Shape as _};
 use skrifa::MetadataProvider as _;
-use vello_cpu::{Pixmap, RenderContext, Resources, peniko};
+use vello_cpu::{Pixmap, Resources, peniko};
 
 /// Longest side of a metafile drawn without a target size (export, thumbnails of the picture).
 pub const DEFAULT_SIDE: u32 = 1024;
@@ -46,7 +47,7 @@ pub fn rasterize(bytes: &[u8], side: u32) -> Option<image::RgbaImage> {
     let pixmaps: Vec<Option<Arc<Pixmap>>> = pic.items.iter_mut().map(|it| it.take_pixels().and_then(|(w, h, px)| premul(w, h, &px))).collect();
     // Pattern tiles shared by several fills are converted once.
     let mut tiles: HashMap<*const Tile, (Option<Arc<Pixmap>>, peniko::Color)> = HashMap::new();
-    let mut ctx = RenderContext::new_with(w, h, vello_cpu::RenderSettings { num_threads: 0, ..Default::default() });
+    let mut ctx = Canvas::new_with(w, h, vello_cpu::RenderSettings { num_threads: 0, ..Default::default() });
     let r = Rect::new(0.0, 0.0, w as f64, h as f64);
     ctx.push_clip_layer(&r.to_path(0.1));
     for it in pic.place(r, [0.0; 4]) {
@@ -142,7 +143,7 @@ pub fn rasterize(bytes: &[u8], side: u32) -> Option<image::RgbaImage> {
 }
 
 /// Draws `draw` inside the device-context clip and every clip path. No region is the default clip.
-fn clipped(ctx: &mut RenderContext, region: Option<&BezPath>, clips: &[Arc<PlacedClip>], draw: impl FnOnce(&mut RenderContext)) {
+fn clipped(ctx: &mut Canvas, region: Option<&BezPath>, clips: &[Arc<PlacedClip>], draw: impl FnOnce(&mut Canvas)) {
     if let Some(region) = region {
         ctx.push_clip_layer(region);
     }
@@ -187,7 +188,7 @@ struct Glyph {
 }
 
 /// Draws a text item; `m` maps its text space to the output.
-fn draw_text(ctx: &mut RenderContext, t: &Text, m: Affine) {
+fn draw_text(ctx: &mut Canvas, t: &Text, m: Affine) {
     let db = FontDb::global();
     let font = &t.font;
     let family = if font.family.trim().is_empty() { "Arial" } else { font.family.trim() };

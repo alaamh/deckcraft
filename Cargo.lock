@@ -1920,11 +1920,13 @@ dependencies = [
  "deckcraft-render",
  "deckcraft-text",
  "hayro-syntax",
+ "image",
  "krilla",
  "kurbo",
  "log",
  "serde",
  "thiserror 2.0.21",
+ "vello_cpu",
  "wasm-bindgen-test",
 ]
 
