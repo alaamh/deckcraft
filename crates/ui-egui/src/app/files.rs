@@ -561,7 +561,11 @@ impl SlideApp {
     /// file. The first presentation that opens takes the place of the empty one host mode started
     /// with ([`Self::start_for_host`]), if that one is still open, untitled and unchanged; later
     /// files open beside the others.
-    pub fn open_from_host(&mut self, name: Option<&str>, bytes: &[u8]) {
+    ///
+    /// `Ok` once the file is the presentation shown; `Err` with the reason when it did not open,
+    /// so the page can say "could not open" instead of leaving what it showed before (the host's
+    /// `deckcraft:opened` and `deckcraft:failed`, FINDINGS UPS-14 in Ask AI).
+    pub fn open_from_host(&mut self, name: Option<&str>, bytes: &[u8]) -> Result<(), String> {
         let blank = self.host_start.filter(|&uid| self.session.documents().iter().any(|d| d.uid == uid && d.path.is_none() && !d.is_dirty()));
         let before = self.session.documents().len();
         let shown = name.unwrap_or("Presentation");
@@ -573,12 +577,13 @@ impl SlideApp {
             let token = self.session.stage_loaded(f);
             self.session.execute("file.adopt", &json!({"path": shown, "token": token}))
         });
-        if let Err(e) = opened {
-            self.notify(e.to_string());
+        let refused = opened.err().map(|e| e.to_string());
+        if let Some(e) = &refused {
+            self.notify(e.clone());
         }
         self.drain_requests();
         if self.session.documents().len() <= before {
-            return;
+            return Err(refused.unwrap_or_else(|| format!("{shown} did not open")));
         }
         self.host_start = None;
         if let Some(opened) = self.session.active().map(|d| d.uid)
@@ -589,6 +594,7 @@ impl SlideApp {
                 self.session.set_active(i);
             }
         }
+        Ok(())
     }
 
     /// Host mode (`?host=parent`) starts with an empty presentation instead of the sample, for

@@ -186,6 +186,10 @@ impl SlideApp {
 
     /// Opens the File tab's view on `page` (keeping its state when it is already open).
     pub fn open_backstage(&mut self, page: backstage::Page) {
+        // Under the view-only lock the File tab is not there (`ribbon::VIEW_ONLY_HIDES`).
+        if self.session.view_only() && self.session.active().is_some() {
+            return;
+        }
         let key = self.docs_key();
         match &mut self.backstage {
             Some(b) => b.go(page),
@@ -205,6 +209,11 @@ impl SlideApp {
     fn sync_backstage(&mut self) {
         let key = self.docs_key();
         let has_doc = self.session.active().is_some();
+        // Under the view-only lock nothing opens the File tab over a presentation.
+        if has_doc && self.session.view_only() {
+            self.backstage = None;
+            return;
+        }
         let stale = self.backstage.as_ref().is_some_and(|b| b.docs != key);
         if has_doc && stale {
             self.backstage = None;
