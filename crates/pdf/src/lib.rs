@@ -570,7 +570,7 @@ impl Exporter<'_> {
         s.set_fill(Some(grey(0xff, 1.0)));
         s.draw_path(&clip);
         s.set_fill(None);
-        let mut replay = vector::Replay { pictures: &mut self.pictures, stats: &mut self.stats, to_page, canvas };
+        let mut replay = vector::Replay { pictures: &mut self.pictures, stats: &mut self.stats, to_page, canvas, clip: None, piece_scale: 1.0 };
         let drawn = replay.draw(s, &recording).is_ok();
         s.pop();
         drawn

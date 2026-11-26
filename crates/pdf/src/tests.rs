@@ -816,10 +816,66 @@ fn three_slides_with_a_photo_keep_their_artwork_as_vectors() {
     assert!(vector.len() * 4 < raster.len(), "vectors {} bytes, pixels {} bytes", vector.len(), raster.len());
 }
 
+/// A JPEG with a camera's EXIF segment and a comment carrying `secret`, after its SOI marker.
+#[cfg(not(target_arch = "wasm32"))]
+fn photo_with_metadata(w: u32, h: u32, secret: &[u8]) -> Vec<u8> {
+    let plain = photo(w, h);
+    let segment = |marker: u8, body: &[u8]| {
+        let len = u16::try_from(body.len() + 2).expect("segment length");
+        let mut out = vec![0xFF, marker];
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(body);
+        out
+    };
+    let mut exif = b"Exif\0\0".to_vec();
+    exif.extend_from_slice(secret);
+    let mut out = plain[..2].to_vec();
+    out.extend(segment(0xE1, &exif));
+    out.extend(segment(0xFE, secret));
+    out.extend_from_slice(&plain[2..]);
+    out
+}
+
+/// RVW-753: a photo stored as its own JPEG leaves its metadata (camera, place, time, comments)
+/// behind, and keeps its picture data.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_photo_is_stored_without_its_metadata() {
+    let secret = b"CAMERA-AND-PLACE-0451";
+    let mut p = deck(1);
+    let jpeg = photo_with_metadata(800, 500, secret);
+    let media = p.add_media("photo.jpg", "image/jpeg", jpeg).expect("media");
+    Arc::make_mut(&mut p.slides[0]).shapes.push(picture(media, 60.0, 120.0, 480.0, 300.0));
+    let bytes = export(&p, &PdfOptions { dpi: 150.0, ..Default::default() }).expect("export");
+    let images = pdf_images(&bytes);
+    assert!(images.iter().any(|(w, h, f)| (*w, *h) == (800, 500) && f.contains(&hayro_syntax::Filter::DctDecode)), "{images:?}");
+    assert!(!bytes.windows(secret.len()).any(|w| w == secret), "the photo's metadata is in the PDF");
+}
+
+/// RVW-753: a cropped photo carries only what the slide shows, as the pixel export did.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_cropped_photo_keeps_only_what_the_slide_shows() {
+    let mut p = deck(1);
+    let media = p.add_media("photo.jpg", "image/jpeg", photo(1600, 1000)).expect("media");
+    let mut shape = picture(media, 60.0, 120.0, 480.0, 300.0);
+    if let deckcraft_model::ShapeKind::Picture { fill } = &mut shape.kind {
+        fill.crop = [0.25, 0.0, 0.25, 0.0];
+    }
+    Arc::make_mut(&mut p.slides[0]).shapes.push(shape);
+    let (bytes, stats) = super::export_with_stats(&p, &PdfOptions { dpi: 200.0, ..Default::default() }).expect("export");
+    assert_eq!(stats.slide_rasters, 0);
+    let images = pdf_images(&bytes);
+    assert_eq!(images.len(), 1, "{images:?}");
+    let (w, h, _) = images[0];
+    assert!(f64::from(w) < f64::from(h) * 1.6 * 0.6, "the whole photo is stored, {w} x {h}: {images:?}");
+}
+
 /// UPS-15: a hostile slide (the largest slide size, full-slide shapes with blurred shadows, glow
 /// and soft edges) is drawn as vectors with every piece drawn as pixels bounded: no pixel buffer
-/// over 16 MB. Drawn whole as pixels, its blurred layers took 1 to 4 GB; the process's own peak
-/// is checked end to end by the CLI's `pdf_memory` test.
+/// over 16 MB, and all of them within the export's budget (RVW-752). Drawn whole as pixels, its
+/// blurred layers took 1 to 4 GB; the process's own peak is checked end to end by the CLI's
+/// `pdf_memory` test.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_hostile_slide_is_drawn_within_a_memory_ceiling() {
@@ -867,5 +923,39 @@ fn a_hostile_slide_is_drawn_within_a_memory_ceiling() {
     assert_eq!(stats.slide_rasters, 0, "the slide is drawn as vectors, not whole as pixels");
     assert!(stats.pieces > 0, "the blurred effects are drawn as pixels, piece by piece");
     assert!(stats.largest_piece_bytes <= CEILING, "a piece drawn as pixels took {} bytes", stats.largest_piece_bytes);
+    // Its pieces would take about 317 million pixels: they share the export's budget (RVW-752).
+    assert!(stats.piece_pixels <= super::vector::MAX_EXPORT_PIECE_PIXELS, "{} pixels in pieces", stats.piece_pixels);
     assert!(stats.largest_recording_bytes <= deckcraft_render::MAX_RECORDING_BYTES);
+}
+
+/// RVW-752: the pieces drawn as pixels share one budget for the whole export. Twelve slides of
+/// blurred shapes do not pile up 16 MB pictures without end: once the budget is spent, each
+/// slide's pieces are drawn smaller, within one piece's pixels.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn many_blurred_shapes_keep_the_export_within_its_pixel_budget() {
+    use deckcraft_model::style::{Effects, Fill, Glow};
+    use deckcraft_model::{ColorRef, Rgba};
+    let mut p = deck(12);
+    let red = ColorRef::rgb(Rgba::rgba(200, 30, 30, 255));
+    let effects = Effects { glow: Some(Glow { color: red.clone(), radius: 30.0 }), soft_edge: Some(10.0), ..Default::default() };
+    for slide in &mut p.slides {
+        let slide = Arc::make_mut(slide);
+        for i in 0..2 {
+            let o = f64::from(i) * 30.0;
+            slide.shapes.push(deckcraft_model::Shape {
+                xfrm: Some(deckcraft_model::Xfrm::new(o, o, 960.0 - 2.0 * o, 540.0 - o)),
+                fill: Some(Fill::Solid { color: red.clone() }),
+                effects: Some(effects.clone()),
+                ..Default::default()
+            });
+        }
+    }
+    let (bytes, stats) = super::export_with_stats(&p, &PdfOptions { dpi: 600.0, ..Default::default() }).expect("export");
+    assert!(bytes.starts_with(b"%PDF-"));
+    let budget = super::vector::MAX_EXPORT_PIECE_PIXELS + 12.0 * super::vector::MIN_SLIDE_PIECE_PIXELS;
+    assert!(stats.piece_pixels <= budget, "{} pixels in {} pieces for one export", stats.piece_pixels, stats.pieces);
+    assert_eq!(stats.slide_rasters, 0, "every slide is drawn as vectors");
+    assert!(stats.pieces > 0, "the blurred effects are drawn as pixels, piece by piece");
+    assert!(stats.largest_piece_bytes <= 16 << 20, "a piece drawn as pixels took {} bytes", stats.largest_piece_bytes);
 }
