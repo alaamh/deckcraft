@@ -388,6 +388,94 @@ struct SysFallback {
     plain_misses: std::collections::HashSet<char>,
     color_misses: std::collections::HashSet<char>,
     generation: u64,
+    /// The characters each fallback family (lower case) draws, as sorted ranges, kept for the
+    /// families read and found not to draw a character: they are not kept loaded for nothing,
+    /// and not read again for the next character they lack.
+    coverage: HashMap<String, Vec<(u32, u32)>>,
+}
+
+/// `points` (code points) as sorted, merged ranges.
+#[cfg(not(target_arch = "wasm32"))]
+fn ranges_of(mut points: Vec<u32>) -> Vec<(u32, u32)> {
+    points.sort_unstable();
+    points.dedup();
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for c in points {
+        match ranges.last_mut() {
+            Some(last) if last.1.checked_add(1) == Some(c) => last.1 = c,
+            _ => ranges.push((c, c)),
+        }
+    }
+    ranges
+}
+
+/// Two sorted range lists as one, overlapping and touching ranges joined.
+#[cfg(not(target_arch = "wasm32"))]
+fn merge_ranges(a: Vec<(u32, u32)>, b: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let mut all = a;
+    all.extend(b);
+    all.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(all.len());
+    for (lo, hi) in all {
+        match out.last_mut() {
+            Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+            _ => out.push((lo, hi)),
+        }
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn in_ranges(ranges: &[(u32, u32)], c: char) -> bool {
+    let c = c as u32;
+    let i = ranges.partition_point(|r| r.1 < c);
+    ranges.get(i).is_some_and(|r| r.0 <= c)
+}
+
+/// The characters face `index` of the font file at `path` maps, read from its `cmap` table alone:
+/// the file's header, its table directory and that one table, never the whole file (a CJK
+/// collection is tens of megabytes; its `cmap`, well under one). `None` when the file is not an
+/// OpenType font or collection this can read (a Mac suitcase, a damaged file), for the caller to
+/// read it whole instead.
+#[cfg(not(target_arch = "wasm32"))]
+fn file_face_coverage(path: &std::path::Path, index: u32) -> Option<Vec<(u32, u32)>> {
+    use skrifa::raw::{FontData, FontRead, tables::cmap::Cmap};
+    use std::io::{Read, Seek, SeekFrom};
+    /// Most tables a face's directory is read for, and the largest `cmap` read.
+    const MAX_TABLES: usize = 1024;
+    const MAX_CMAP: usize = 32 << 20;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut read_at = |at: u64, len: usize| -> Option<Vec<u8>> {
+        file.seek(SeekFrom::Start(at)).ok()?;
+        let mut bytes = vec![0; len];
+        file.read_exact(&mut bytes).ok()?;
+        Some(bytes)
+    };
+    let be32 = |b: &[u8]| -> Option<u32> { Some(u32::from_be_bytes(b.get(..4)?.try_into().ok()?)) };
+    let head = read_at(0, 12)?;
+    let face_at = if head.get(..4)? == b"ttcf" {
+        if index >= be32(head.get(8..)?)? {
+            return None;
+        }
+        u64::from(be32(&read_at(12 + 4 * u64::from(index), 4)?)?)
+    } else if index == 0 {
+        0
+    } else {
+        return None;
+    };
+    let dir = read_at(face_at, 12)?;
+    let tables = usize::from(u16::from_be_bytes([*dir.get(4)?, *dir.get(5)?])).min(MAX_TABLES);
+    let records = read_at(face_at + 12, tables * 16)?;
+    let record = records.as_chunks::<16>().0.iter().find(|r| r.starts_with(b"cmap"))?;
+    let (offset, length) = (be32(record.get(8..)?)?, usize::try_from(be32(record.get(12..)?)?).ok()?);
+    if length > MAX_CMAP {
+        return None;
+    }
+    let bytes = read_at(u64::from(offset), length)?;
+    let cmap = Cmap::read(FontData::new(&bytes)).ok()?;
+    let (_, _, subtable) = cmap.best_subtable()?;
+    // A code point mapped to glyph 0 (the format 4 end marker, U+FFFF) draws nothing.
+    Some(ranges_of(subtable.iter().filter(|(_, glyph)| glyph.to_u32() != 0).map(|(c, _)| c).collect()))
 }
 
 /// Does face `index` of `data` carry colour glyph tables?
@@ -923,7 +1011,46 @@ impl FontDb {
             sys.misses.clear();
             sys.plain_misses.clear();
             sys.color_misses.clear();
+            sys.coverage.clear();
         }
+    }
+
+    /// The characters any cataloged face of `family` maps (the faces [`FontDb::load_cataloged`]
+    /// would load), from each face's `cmap` table alone ([`file_face_coverage`]); a face that
+    /// can't be read that way is read whole and dropped. Nothing is kept loaded.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn family_coverage(&self, family: &str) -> Vec<(u32, u32)> {
+        let mut faces = self.catalog.styles(family);
+        if faces.is_empty() {
+            faces = self.legacy_faces(family);
+        }
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for info in faces {
+            let face = match info.path.as_deref().and_then(|path| file_face_coverage(path, info.index)) {
+                Some(face) => face,
+                None => {
+                    let Ok(data) = self.catalog.load(&info) else { continue };
+                    let Ok(font) = skrifa::FontRef::from_index(&data.bytes, data.index) else { continue };
+                    ranges_of(font.charmap().mappings().map(|(c, _)| c).collect())
+                }
+            };
+            ranges = merge_ranges(ranges, face);
+        }
+        ranges
+    }
+
+    /// Whether fallback family `family` draws `c`, from its coverage (read once, without loading
+    /// the family, and kept until the catalogue changes).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fallback_draws(&self, family: &str, c: char) -> bool {
+        let key = family.to_ascii_lowercase();
+        if let Some(ranges) = self.sys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).coverage.get(&key) {
+            return in_ranges(ranges, c);
+        }
+        let ranges = self.family_coverage(family);
+        let draws = in_ranges(&ranges, c);
+        self.sys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).coverage.insert(key, ranges);
+        draws
     }
 
     /// Resolve a family + style to a face, falling back to the closest style of the family, then to
@@ -1173,19 +1300,32 @@ impl FontDb {
         if self.sys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).misses.contains(&c) {
             return false;
         }
-        for fam in SYSTEM_FALLBACKS {
-            if !self.is_loaded(fam) && cataloged.iter().any(|f| f.eq_ignore_ascii_case(fam)) {
-                self.load_cataloged(fam);
-                if covered(self) {
-                    return true;
-                }
-            }
+        if self.load_fallback_families(SYSTEM_FALLBACKS, &cataloged, c, &covered) {
+            return true;
         }
         if self.load_covering(c, 40 << 20, accept) {
             return true;
         }
         if remember_miss {
             self.sys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).misses.insert(c);
+        }
+        false
+    }
+
+    /// Load the first of `families` (installed, in `cataloged`) that draws `c`, until `covered`.
+    /// A family read before and found not to draw `c` is not read again; one read now is loaded
+    /// (and kept, by the catalogue) only when it draws `c` (UPS-15: a run of emoji loaded every
+    /// CJK family, 600 MB, none of which drew them).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_fallback_families(&self, families: &[&str], cataloged: &[String], c: char, covered: &impl Fn(&FontDb) -> bool) -> bool {
+        for fam in families {
+            if self.is_loaded(fam) || !cataloged.iter().any(|f| f.eq_ignore_ascii_case(fam)) || !self.fallback_draws(fam, c) {
+                continue;
+            }
+            self.load_cataloged(fam);
+            if covered(self) {
+                return true;
+            }
         }
         false
     }
@@ -1303,6 +1443,11 @@ impl FontDb {
         let mut previous_bytes = None;
         for info in candidates {
             if info.file_bytes.is_some_and(|size| size > max_bytes) {
+                continue;
+            }
+            // Its `cmap` alone first: a face that does not map `c` is not read whole (UPS-15: one
+            // emoji no installed face drew read every font file on the machine, 1.2 GB on macOS).
+            if info.path.as_deref().and_then(|path| file_face_coverage(path, info.index)).is_some_and(|face| !in_ranges(&face, c)) {
                 continue;
             }
             let Ok(data) = self.catalog.load(info) else { continue };
@@ -1449,6 +1594,66 @@ mod font_dir_tests {
         assert_ne!(resolved.family, missing.family);
         assert!(infos.iter().any(|info| info.family == resolved.family && info.style == resolved.style));
         assert!(resolved.covers('A'));
+    }
+
+    #[test]
+    fn fallback_coverage_ranges_merge_and_answer_lookups() {
+        assert_eq!(ranges_of(vec![5, 1, 2, 3, 9, 3]), [(1, 3), (5, 5), (9, 9)]);
+        assert_eq!(merge_ranges(vec![(1, 3), (10, 20)], vec![(4, 6), (15, 30), (40, 40)]), [(1, 6), (10, 30), (40, 40)]);
+        let r = [(0x41, 0x5a), (0x4e00, 0x9fff)];
+        assert!(in_ranges(&r, 'A') && in_ranges(&r, 'Z') && in_ranges(&r, '漢'));
+        assert!(!in_ranges(&r, 'a') && !in_ranges(&r, '\u{1f642}') && !in_ranges(&[], 'A'));
+    }
+
+    #[test]
+    fn a_family_coverage_is_read_without_loading_the_family() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let db = FontDb::with_font_dirs(vec![dir]);
+        db.load_system_fonts();
+        let ranges = db.family_coverage("DeckCraft Legacy");
+        assert!(in_ranges(&ranges, 'A'), "{ranges:?}");
+        assert!(!in_ranges(&ranges, '\u{1f642}'));
+        assert!(!db.is_loaded("DeckCraft Legacy"), "reading coverage keeps nothing loaded");
+    }
+
+    /// A face's characters read from its `cmap` table alone are the ones its whole file maps; a
+    /// file that is not a font, or a face past the end, gives none.
+    #[test]
+    fn a_faces_cmap_alone_gives_the_characters_the_whole_file_maps() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/legacy-regular.ttf");
+        let data = std::fs::read(&path).unwrap();
+        let font = skrifa::FontRef::from_index(&data, 0).unwrap();
+        let whole = ranges_of(font.charmap().mappings().map(|(c, _)| c).collect());
+        assert!(!whole.is_empty());
+        assert_eq!(file_face_coverage(&path, 0), Some(whole));
+        assert_eq!(file_face_coverage(&path, 1), None, "a single font has one face");
+        let junk = std::env::temp_dir().join(format!("deckcraft-not-a-font-{}.ttf", std::process::id()));
+        std::fs::write(&junk, b"not a font at all").unwrap();
+        assert_eq!(file_face_coverage(&junk, 0), None);
+        let _ = std::fs::remove_file(junk);
+    }
+
+    /// UPS-15: a fallback family that does not draw the character is not loaded for it. Before,
+    /// each installed fallback family was loaded (and kept) in turn until one drew it, so a run of
+    /// emoji loaded every CJK family on the machine, 600 MB, none of which drew them.
+    #[test]
+    fn a_fallback_family_that_does_not_draw_the_character_is_not_loaded() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let db = FontDb::with_font_dirs(vec![dir]);
+        db.load_system_fonts();
+        let cataloged = db.catalog.families().to_vec();
+        let family = "DeckCraft Legacy";
+        assert!(cataloged.iter().any(|f| f.eq_ignore_ascii_case(family)), "{cataloged:?}");
+        let emoji = '\u{1f642}';
+        let draws = |c: char| move |db: &FontDb| db.read_faces().iter().any(|f| f.covers(c));
+        assert!(!db.load_fallback_families(&[family], &cataloged, emoji, &draws(emoji)));
+        assert!(!db.is_loaded(family), "a family that does not draw the emoji was loaded for it");
+        // Asked again, its coverage is known: it is not read or loaded again.
+        assert!(!db.load_fallback_families(&[family], &cataloged, emoji, &draws(emoji)));
+        assert!(!db.is_loaded(family));
+        // A character it draws loads it.
+        assert!(db.load_fallback_families(&[family], &cataloged, 'A', &|db: &FontDb| db.is_loaded(family)));
+        assert!(db.is_loaded(family));
     }
 
     #[test]

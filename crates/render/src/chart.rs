@@ -1,5 +1,6 @@
 //! Charts: title, plot area with axes and gridlines, series marks, legend.
 
+use crate::canvas::Canvas;
 use std::collections::HashMap;
 
 use deckcraft_color::{ColorTransform, Rgba, SchemeSlot};
@@ -9,7 +10,6 @@ use deckcraft_model::resolve::Ctx;
 use deckcraft_model::style::{ColorRef, Fill};
 use deckcraft_model::text::{Align, Anchor, Bullet, TextBody};
 use kurbo::{Affine, BezPath, Point, Rect, Shape as _};
-use vello_cpu::RenderContext;
 
 use crate::color;
 
@@ -65,7 +65,7 @@ fn paint_of(ctx: &Ctx, f: Option<&Fill>, fallback: Rgba) -> Paint {
 }
 
 /// Fill `r` (in the space `m` maps to the output) with `p`.
-fn fill_with(ctx: &mut RenderContext, p: &Paint, r: Rect, m: Affine) {
+fn fill_with(ctx: &mut Canvas, p: &Paint, r: Rect, m: Affine) {
     match p {
         Paint::Color(c) => {
             ctx.set_transform(m);
@@ -180,7 +180,7 @@ pub(crate) struct LabelStyle {
     pub(crate) bold: bool,
 }
 
-pub(crate) fn label(ctx: &mut RenderContext, rctx: &Ctx, m: Affine, text: &str, r: Rect, style: LabelStyle) {
+pub(crate) fn label(ctx: &mut Canvas, rctx: &Ctx, m: Affine, text: &str, r: Rect, style: LabelStyle) {
     let LabelStyle { size, align, anchor, col, bold } = style;
     let mut body = TextBody::from_text(text);
     body.body.inset_l = Some(0.0);
@@ -287,7 +287,7 @@ fn cells_over_budget(categories: usize, series: usize) -> bool {
     categories.saturating_mul(series.max(1)) > MAX_CHART_CELLS
 }
 
-pub fn draw(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, w: f64, h: f64) {
+pub fn draw(ctx: &mut Canvas, rctx: &Ctx, c: &Chart, m: Affine, w: f64, h: f64) {
     if over_cell_budget(c) {
         return;
     }
@@ -318,7 +318,7 @@ pub fn default_text_color() -> ColorRef {
     ColorRef::scheme(SchemeSlot::Tx1).with(ColorTransform::LumMod(65000)).with(ColorTransform::LumOff(35000))
 }
 
-fn draw_inner(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, frame: ChartFrame<'_>) {
+fn draw_inner(ctx: &mut Canvas, rctx: &Ctx, c: &Chart, frame: ChartFrame<'_>) {
     let ChartFrame { transform: m, width: w, height: h, boxes } = frame;
     // Text without a colour of its own takes PowerPoint's default, the theme's text colour at
     // lumMod 65 % / lumOff 35 % (595959 on a light theme, light grey on a dark one), so a chart
@@ -568,7 +568,7 @@ struct LegendDraw<'a, 'ctx> {
     width: f64,
 }
 
-fn draw_legend(ctx: &mut RenderContext, draw: &LegendDraw<'_, '_>, mut area: Rect) -> Rect {
+fn draw_legend(ctx: &mut Canvas, draw: &LegendDraw<'_, '_>, mut area: Rect) -> Rect {
     let rctx = draw.rctx;
     let c = draw.chart;
     let m = draw.transform;
@@ -688,7 +688,7 @@ struct GridlineDrawing<'a, 'ctx> {
     to_axis: &'a dyn Fn(bool, f64) -> f64,
 }
 
-fn draw_gridlines(ctx: &mut RenderContext, draw: &GridlineDrawing<'_, '_>) {
+fn draw_gridlines(ctx: &mut Canvas, draw: &GridlineDrawing<'_, '_>) {
     let rctx = draw.rctx;
     let c = draw.chart;
     let m = draw.transform;
@@ -794,7 +794,7 @@ struct CategoryLabelDrawing<'a, 'ctx> {
     text_color: Rgba,
 }
 
-fn draw_category_labels(ctx: &mut RenderContext, draw: &CategoryLabelDrawing<'_, '_>) {
+fn draw_category_labels(ctx: &mut Canvas, draw: &CategoryLabelDrawing<'_, '_>) {
     let rctx = draw.rctx;
     let c = draw.chart;
     let m = draw.transform;
@@ -855,7 +855,7 @@ struct AxisTitleDrawing<'a> {
     horiz: bool,
 }
 
-fn draw_axis_titles(ctx: &mut RenderContext, rctx: &Ctx, draw: &AxisTitleDrawing<'_>, mut area: Rect) -> Rect {
+fn draw_axis_titles(ctx: &mut Canvas, rctx: &Ctx, draw: &AxisTitleDrawing<'_>, mut area: Rect) -> Rect {
     let c = draw.chart;
     let m = draw.transform;
     let base = draw.base;
@@ -921,7 +921,7 @@ struct LineDrawing<'a, 'ctx> {
     error_marks: &'a mut Vec<(f64, f64, f64, f64, bool)>,
 }
 
-fn draw_lines(ctx: &mut RenderContext, draw: &mut LineDrawing<'_, '_>) {
+fn draw_lines(ctx: &mut Canvas, draw: &mut LineDrawing<'_, '_>) {
     let c = draw.chart;
     let rctx = draw.rctx;
     let m = draw.transform;
@@ -1024,7 +1024,7 @@ fn draw_lines(ctx: &mut RenderContext, draw: &mut LineDrawing<'_, '_>) {
     }
 }
 
-fn draw_bars(ctx: &mut RenderContext, draw: &BarDrawing<'_, '_>) -> Vec<(f64, f64, f64, f64, bool)> {
+fn draw_bars(ctx: &mut Canvas, draw: &BarDrawing<'_, '_>) -> Vec<(f64, f64, f64, f64, bool)> {
     let c = draw.chart;
     let rctx = draw.rctx;
     let m = draw.transform;
@@ -1190,7 +1190,7 @@ mod bar_label_tests {
     }
 }
 
-fn draw_pie(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, area: Rect, base: f64, text_col: Rgba) {
+fn draw_pie(ctx: &mut Canvas, rctx: &Ctx, c: &Chart, m: Affine, area: Rect, base: f64, text_col: Rgba) {
     let Some(s) = c.series.first() else { return };
     let vals: Vec<f64> = s.values.iter().map(|v| v.unwrap_or(0.0).max(0.0)).collect();
     let total: f64 = vals.iter().sum();
@@ -1392,7 +1392,7 @@ struct TrendlineLayout<'a> {
     to_axis: &'a dyn Fn(bool, f64) -> f64,
 }
 
-fn draw_trendlines(ctx: &mut RenderContext, rctx: &Ctx, c: &Chart, m: Affine, layout: TrendlineLayout<'_>) {
+fn draw_trendlines(ctx: &mut Canvas, rctx: &Ctx, c: &Chart, m: Affine, layout: TrendlineLayout<'_>) {
     let TrendlineLayout { plot, band, slot, xscale, ncat, horiz, base, text_col, to_axis } = layout;
     let mut label_n = 0usize;
     for s in &c.series {

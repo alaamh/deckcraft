@@ -9,12 +9,13 @@
 //!
 //! `circle` stays a radial vello gradient (see `paint::gradient`).
 
+use crate::canvas::Canvas;
 use std::sync::Arc;
 
 use deckcraft_color::Rgba;
 use deckcraft_model::style::GradientFlip;
 use kurbo::{Affine, BezPath, PathEl, Point, Rect};
-use vello_cpu::{Pixmap, RenderContext, peniko};
+use vello_cpu::{Pixmap, peniko};
 
 /// Longest side of the rasterised gradient, in pixels (bilinear sampling smooths the rest).
 const MAX_SIDE: f64 = 384.0;
@@ -293,7 +294,7 @@ pub fn ramp(stops: &[(f64, Rgba)]) -> Vec<Rgba> {
 /// Fill `path` with a `rect` or `shape` path gradient of `stops` (sorted and expanded, see
 /// `ramp::expand`) over `bounds`, faded by `alpha`; `m` maps the path to the output.
 #[allow(clippy::too_many_arguments)]
-pub fn fill(ctx: &mut RenderContext, kind: &str, focus: [f64; 4], stops: &[(f64, Rgba)], bounds: Rect, path: &BezPath, m: Affine, alpha: f64) {
+pub fn fill(ctx: &mut Canvas, kind: &str, focus: [f64; 4], stops: &[(f64, Rgba)], bounds: Rect, path: &BezPath, m: Affine, alpha: f64) {
     fill_tiled(ctx, kind, focus, stops, bounds, bounds, path, m, alpha);
 }
 
@@ -302,7 +303,7 @@ pub fn fill(ctx: &mut RenderContext, kind: &str, focus: [f64; 4], stops: &[(f64,
 /// as [`fill`] does.
 #[allow(clippy::too_many_arguments)]
 pub fn fill_tiled(
-    ctx: &mut RenderContext,
+    ctx: &mut Canvas,
     kind: &str,
     focus: [f64; 4],
     stops: &[(f64, Rgba)],
@@ -330,7 +331,7 @@ pub(crate) fn tiled_sample(cover: Rect, tile: Rect) -> (Rect, bool, bool) {
 /// Fill `path` with repeated path-gradient tiles, reflecting alternate tiles along `flip` axes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fill_tiled_flipped(
-    ctx: &mut RenderContext,
+    ctx: &mut Canvas,
     kind: &str,
     focus: [f64; 4],
     stops: &[(f64, Rgba)],
@@ -519,7 +520,7 @@ mod tests {
     #[test]
     fn a_dense_shape_gradient_renders_promptly() {
         let path = many_segment_square(20_000);
-        let mut ctx = RenderContext::new(400, 400);
+        let mut ctx = Canvas::new(400, 400);
         let stops = [(0.0, Rgba::rgb(0, 0, 0)), (1.0, Rgba::rgb(255, 255, 255))];
         let t = std::time::Instant::now();
         fill(&mut ctx, "shape", CENTRE, &stops, Rect::new(0.0, 0.0, 200.0, 200.0), &path, Affine::scale(2.0), 1.0);
@@ -532,7 +533,7 @@ mod tests {
         // One polygon over the per-polygon cap is dropped by `polygons`.
         let path = many_segment_square(26_000);
         assert!(polygons(&path).is_empty());
-        let mut ctx = RenderContext::new(64, 64);
+        let mut ctx = Canvas::new(64, 64);
         let stops = [(0.0, Rgba::rgb(0, 0, 0)), (1.0, Rgba::rgb(255, 255, 255))];
         fill(&mut ctx, "shape", CENTRE, &stops, Rect::new(0.0, 0.0, 64.0, 64.0), &path, Affine::IDENTITY, 1.0);
         ctx.flush();
@@ -573,7 +574,7 @@ mod tests {
         let tile = Rect::new(-1200.0, -200.0, 400.0, 200.0);
         let (w, k) = (800u16, 2.0);
         let stops = [(0.0, Rgba::WHITE), (0.5, Rgba::WHITE), (0.5, Rgba::BLACK), (1.0, Rgba::BLACK)];
-        let mut ctx = RenderContext::new(w, 400);
+        let mut ctx = Canvas::new(w, 400);
         fill_tiled(&mut ctx, "rect", [0.0, 0.0, 1.0, 1.0], &stops, b, tile, &b.to_path(0.1), Affine::scale(k), 1.0);
         ctx.flush();
         let mut px = vec![0u8; usize::from(w) * 400 * 4];

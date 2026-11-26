@@ -3110,7 +3110,7 @@ fn charts_in_degenerate_frames_draw_without_panicking() {
         ChartType::Sunburst,
         ChartType::Combo,
     ];
-    let mut ctx = vello_cpu::RenderContext::new(64, 64);
+    let mut ctx = crate::canvas::Canvas::new(64, 64);
     for k in kinds {
         for (w, h) in [(0.0, 403.0), (403.0, 0.0), (0.0, 0.0), (2.0, 400.0), (400.0, 2.0), (12.0, 12.0)] {
             for legend in [None, Some("b"), Some("t"), Some("r"), Some("l"), Some("tr")] {
