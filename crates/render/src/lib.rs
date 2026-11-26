@@ -9,6 +9,7 @@
 
 mod bevel;
 mod camera;
+mod canvas;
 mod chart;
 mod chartex;
 mod colr;
@@ -46,11 +47,13 @@ use deckcraft_text::datetime::{self, DateTime};
 use deckcraft_text::{Fields, Opts};
 use kurbo::{Affine, BezPath, PathEl, Point, Rect, Shape as _, Vec2};
 use vello_common::filter_effects::{EdgeMode, Filter, FilterPrimitive};
-use vello_cpu::{RenderContext, Resources, peniko};
+use vello_cpu::{Resources, peniko};
 
+use canvas::Canvas;
+pub use canvas::{Command, MAX_RECORDING_BYTES, Recording, draw_bounds, filter_reach, plain_compose, vector_paint};
 pub use deckcraft_anim::{transition_frame, transition_layers, uses_slide_parts};
 pub use extent::{Region, TILE, layout_extent, pasteboard_region, slide_extent};
-pub use images::{decode as decode_image, gif_frame};
+pub use images::{decode as decode_image, gif_frame, source_of as picture_source};
 pub use morph_path::PathMorph;
 pub use morph_text::TextMorph;
 pub use pattern::{is_fg as pattern_is_fg, presets as pattern_presets, tile as pattern_tile};
@@ -78,8 +81,8 @@ pub use raster::{Image, MAX_SIDE, dpi_for_scale, image_dpi};
 use renderer::RENDERER;
 pub use renderer::Renderer;
 pub use slide::{
-    SlidePart, needs_filters, panics_caught, render_blend, render_layout, render_shape, render_shapes, render_slide, render_slide_drawn,
-    render_slide_part,
+    SlidePart, needs_filters, panics_caught, record_slide, render_blend, render_layout, render_shape, render_shapes, render_slide,
+    render_slide_drawn, render_slide_part,
 };
 pub(crate) use stroke::stroke;
 #[cfg(test)]

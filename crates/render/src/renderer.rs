@@ -112,9 +112,9 @@ struct FxSource<'a> {
 }
 
 impl Renderer {
-    fn canvas(pres: &Presentation, opts: &RenderOpts, filters: bool) -> (RenderContext, u16, u16, Affine) {
+    fn canvas(pres: &Presentation, opts: &RenderOpts, filters: bool) -> (Canvas, u16, u16, Affine) {
         let (w, h) = output_size(pres, opts);
-        let mut ctx = RenderContext::new_with(
+        let mut ctx = Canvas::new_with(
             w,
             h,
             vello_cpu::RenderSettings { num_threads: if cfg!(target_arch = "wasm32") || filters { 0 } else { opts.threads }, ..Default::default() },
@@ -140,7 +140,7 @@ impl Renderer {
     }
 
     /// Background plus the master and layout graphics the slide shows.
-    fn backdrop(&mut self, ctx: &mut RenderContext, f: &Frame, rctx: &Ctx, slide: &Slide, view: Affine) {
+    fn backdrop(&mut self, ctx: &mut Canvas, f: &Frame, rctx: &Ctx, slide: &Slide, view: Affine) {
         // Backdrop graphics never take shape states: their ids may clash with the slide's shapes.
         let bopts = RenderOpts { state: None, date_text: f.opts.date_text.clone(), ..*f.opts };
         let bf = Frame { pres: f.pres, opts: &bopts, fields: f.fields.clone() };
@@ -163,6 +163,26 @@ impl Renderer {
                 }
             }
         }
+    }
+
+    /// Slide `index` (backdrop, then its shapes) recorded instead of drawn: the drawing calls,
+    /// in the pixel space `opts` gives, for a vector back end.
+    pub(crate) fn record_slide(&mut self, pres: &Presentation, slide: &Slide, index: usize, opts: &RenderOpts) -> super::canvas::Recording {
+        self.render_work = 0;
+        self.shadow_work = 0;
+        self.skip = None;
+        self.in_shadow_pass = false;
+        let (w, h) = output_size(pres, opts);
+        let mut ctx = Canvas::record(w, h);
+        let view = Affine::translate((opts.offset.0, opts.offset.1)) * Affine::scale(opts.scale);
+        let f = Frame { pres, opts, fields: Self::fields(pres, index, opts) };
+        if let Some(rctx) = Ctx::for_slide(pres, slide) {
+            self.backdrop(&mut ctx, &f, &rctx, slide, view);
+            for s in &slide.shapes {
+                self.shape(&mut ctx, &f, &rctx, s, view, 0);
+            }
+        }
+        ctx.into_recording().unwrap_or_default()
     }
 
     pub(crate) fn slide(&mut self, pres: &Presentation, slide: &Slide, index: usize, opts: &RenderOpts) -> Image {
@@ -271,7 +291,7 @@ impl Renderer {
         self.skip = None;
         self.in_shadow_pass = false;
         let (w, h) = output_size(pres, opts);
-        let mut ctx = RenderContext::new_with(w, h, vello_cpu::RenderSettings { num_threads: 0, ..Default::default() });
+        let mut ctx = Canvas::new_with(w, h, vello_cpu::RenderSettings { num_threads: 0, ..Default::default() });
         let view = Affine::translate((opts.offset.0, opts.offset.1)) * Affine::scale(opts.scale);
         let f = Frame { pres, opts, fields: SlideFields::new(1, String::new(), opts) };
         if let Some(m) = pres.masters.get(mi) {
@@ -301,7 +321,7 @@ impl Renderer {
         self.finish(ctx, w, h)
     }
 
-    pub(crate) fn finish(&mut self, mut ctx: RenderContext, w: u16, h: u16) -> Image {
+    pub(crate) fn finish(&mut self, mut ctx: Canvas, w: u16, h: u16) -> Image {
         ctx.flush();
         let mut pixels = vec![0u8; w as usize * h as usize * 4];
         if let Some(pm) = vello_cpu::PixmapMut::new(w, h, &mut pixels) {
@@ -310,7 +330,7 @@ impl Renderer {
         Image { width: w as u32, height: h as u32, pixels }
     }
 
-    fn background(&mut self, ctx: &mut RenderContext, f: &Frame, rctx: &Ctx, slide: Option<&Slide>, view: Affine) {
+    fn background(&mut self, ctx: &mut Canvas, f: &Frame, rctx: &Ctx, slide: Option<&Slide>, view: Affine) {
         let (fill, ph) = resolve::background(rctx, slide);
         if f.opts.transparent_background {
             self.bg = Some((fill, ph, view));
@@ -327,7 +347,7 @@ impl Renderer {
         self.bg = Some((fill, ph, view));
     }
 
-    pub(crate) fn shape(&mut self, ctx: &mut RenderContext, f: &Frame, rctx: &Ctx, s: &Shape, parent: Affine, depth: usize) {
+    pub(crate) fn shape(&mut self, ctx: &mut Canvas, f: &Frame, rctx: &Ctx, s: &Shape, parent: Affine, depth: usize) {
         if depth == 0 {
             let outer = std::mem::replace(&mut self.view, parent);
             self.shape_at(ctx, f, rctx, s, parent, depth);
@@ -409,7 +429,7 @@ impl Renderer {
         }
     }
 
-    fn shape_at(&mut self, ctx: &mut RenderContext, f: &Frame, rctx: &Ctx, s: &Shape, parent: Affine, depth: usize) {
+    fn shape_at(&mut self, ctx: &mut Canvas, f: &Frame, rctx: &Ctx, s: &Shape, parent: Affine, depth: usize) {
         if depth > 32 || (s.hidden && !f.opts.show_hidden) || self.skipped(f.opts.skip, s.id) {
             return;
         }
@@ -558,7 +578,7 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     fn fill_geometry(
         &self,
-        ctx: &mut RenderContext,
+        ctx: &mut Canvas,
         f: &Frame,
         rctx: &Ctx,
         fl: &Fill,
@@ -602,18 +622,7 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn geometry_shape(
-        &mut self,
-        ctx: &mut RenderContext,
-        f: &Frame,
-        rctx: &Ctx,
-        s: &Shape,
-        m: Affine,
-        w: f64,
-        h: f64,
-        st: &ShapeState,
-        depth: usize,
-    ) {
+    fn geometry_shape(&mut self, ctx: &mut Canvas, f: &Frame, rctx: &Ctx, s: &Shape, m: Affine, w: f64, h: f64, st: &ShapeState, depth: usize) {
         let (geo, fades) = match self.paths.iter().find(|p| p.id == s.id) {
             Some(pm) => self.morphs.geometry(pm, s, w, h),
             None => (self.scaled_geometry(s, m, depth, w, h), Vec::new()),
@@ -667,7 +676,7 @@ impl Renderer {
         self.per_point(turn.map_or(d.m, |t| d.m * t.inverse()), d.depth)
     }
 
-    fn cast_effects(&mut self, ctx: &mut RenderContext, d: &ShapeDraw) {
+    fn cast_effects(&mut self, ctx: &mut Canvas, d: &ShapeDraw) {
         let m = d.m;
         let w = d.w;
         let h = d.h;
@@ -709,7 +718,7 @@ impl Renderer {
         }
     }
 
-    fn draw_extrusion(&mut self, ctx: &mut RenderContext, d: &ShapeDraw, pt: f64) {
+    fn draw_extrusion(&mut self, ctx: &mut Canvas, d: &ShapeDraw, pt: f64) {
         let m = d.m;
         let w = d.w;
         let h = d.h;
@@ -736,7 +745,7 @@ impl Renderer {
         }
     }
 
-    fn draw_contour(&mut self, ctx: &mut RenderContext, d: &ShapeDraw, pt: f64) {
+    fn draw_contour(&mut self, ctx: &mut Canvas, d: &ShapeDraw, pt: f64) {
         let m = d.m;
         let fill_ph = d.fill_ph;
         let rctx = d.rctx;
@@ -756,7 +765,7 @@ impl Renderer {
         }
     }
 
-    fn draw_fill(&mut self, ctx: &mut RenderContext, d: &ShapeDraw) {
+    fn draw_fill(&mut self, ctx: &mut Canvas, d: &ShapeDraw) {
         let m = d.m;
         let w = d.w;
         let h = d.h;
@@ -835,7 +844,7 @@ impl Renderer {
         }
     }
 
-    fn draw_fill_overlay(&mut self, ctx: &mut RenderContext, d: &ShapeDraw) {
+    fn draw_fill_overlay(&mut self, ctx: &mut Canvas, d: &ShapeDraw) {
         let m = d.m;
         let w = d.w;
         let h = d.h;
@@ -867,7 +876,7 @@ impl Renderer {
         }
     }
 
-    fn draw_bevel(&mut self, ctx: &mut RenderContext, d: &ShapeDraw, pt: f64) {
+    fn draw_bevel(&mut self, ctx: &mut Canvas, d: &ShapeDraw, pt: f64) {
         let m = d.m;
         let w = d.w;
         let h = d.h;
@@ -899,7 +908,7 @@ impl Renderer {
         }
     }
 
-    fn draw_outline(&mut self, ctx: &mut RenderContext, d: &ShapeDraw) {
+    fn draw_outline(&mut self, ctx: &mut Canvas, d: &ShapeDraw) {
         let m = d.m;
         let w = d.w;
         let h = d.h;
@@ -993,7 +1002,7 @@ impl Renderer {
         }
     }
 
-    fn draw_feather(&mut self, ctx: &mut RenderContext, d: &ShapeDraw, r: f64) {
+    fn draw_feather(&mut self, ctx: &mut Canvas, d: &ShapeDraw, r: f64) {
         let m = d.m;
         let outline = &d.outline;
         // Feather: the shape (fill and line) fades to nothing at its outline. Measured on
@@ -1017,7 +1026,7 @@ impl Renderer {
         ctx.pop_layer();
     }
 
-    fn draw_inner_shadow(&mut self, ctx: &mut RenderContext, d: &ShapeDraw) {
+    fn draw_inner_shadow(&mut self, ctx: &mut Canvas, d: &ShapeDraw) {
         let m = d.m;
         let w = d.w;
         let h = d.h;
@@ -1050,7 +1059,7 @@ impl Renderer {
         }
     }
 
-    fn draw_text_body(&mut self, ctx: &mut RenderContext, d: &ShapeDraw) {
+    fn draw_text_body(&mut self, ctx: &mut Canvas, d: &ShapeDraw) {
         let m = d.m;
         let w = d.w;
         let h = d.h;
@@ -1124,7 +1133,7 @@ impl Renderer {
         }
     }
 
-    fn effects_below(&mut self, ctx: &mut RenderContext, rctx: &Ctx, e: &Effects, ph: Option<Rgba>, src: FxSource) {
+    fn effects_below(&mut self, ctx: &mut Canvas, rctx: &Ctx, e: &Effects, ph: Option<Rgba>, src: FxSource) {
         let FxSource { geo, fill, fill_alpha, outline, content, m, w, h } = src;
         let silhouette = {
             let mut p = BezPath::new();

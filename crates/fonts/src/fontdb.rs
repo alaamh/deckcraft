@@ -398,6 +398,48 @@ pub struct FontDb {
 struct SysFallback {
     enabled: bool,
     misses: std::collections::HashSet<char>,
+    /// The characters each fallback family (lower case) draws, as sorted ranges, kept for the
+    /// families read and found not to draw a character: they are not kept loaded for nothing,
+    /// and not read again for the next character they lack.
+    coverage: HashMap<String, Vec<(u32, u32)>>,
+}
+
+/// `points` (code points) as sorted, merged ranges.
+#[cfg(not(target_arch = "wasm32"))]
+fn ranges_of(mut points: Vec<u32>) -> Vec<(u32, u32)> {
+    points.sort_unstable();
+    points.dedup();
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for c in points {
+        match ranges.last_mut() {
+            Some(last) if last.1.checked_add(1) == Some(c) => last.1 = c,
+            _ => ranges.push((c, c)),
+        }
+    }
+    ranges
+}
+
+/// Two sorted range lists as one, overlapping and touching ranges joined.
+#[cfg(not(target_arch = "wasm32"))]
+fn merge_ranges(a: Vec<(u32, u32)>, b: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    let mut all = a;
+    all.extend(b);
+    all.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(all.len());
+    for (lo, hi) in all {
+        match out.last_mut() {
+            Some(last) if lo <= last.1.saturating_add(1) => last.1 = last.1.max(hi),
+            _ => out.push((lo, hi)),
+        }
+    }
+    out
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn in_ranges(ranges: &[(u32, u32)], c: char) -> bool {
+    let c = c as u32;
+    let i = ranges.partition_point(|r| r.1 < c);
+    ranges.get(i).is_some_and(|r| r.0 <= c)
 }
 
 /// Does face `index` of `data` carry colour glyph tables?
@@ -1166,15 +1208,51 @@ impl FontDb {
     fn load_family(&self, family: &str, _loading: &std::sync::MutexGuard<'_, ()>) -> bool {
         // Not skipped when some face of the family is loaded: a lookup by a Windows family name
         // loads only that style's file, and the family's other files must still load later.
-        let paths: Vec<std::path::PathBuf> = {
-            let cat = self.read_catalog();
-            let mut p: Vec<_> = cat.iter().filter(|c| c.family.eq_ignore_ascii_case(family)).map(|c| c.path.clone()).collect();
-            p.sort();
-            p.dedup();
-            p
-        };
-        self.add_fonts(paths.iter().filter(|p| std::fs::metadata(p).is_ok_and(|m| font_file_ok(&m))).filter_map(|p| std::fs::read(p).ok()).collect());
+        self.add_fonts(self.family_files(family));
         self.is_loaded(family)
+    }
+
+    /// The characters any cataloged file of `family` maps. The files are read one at a time and
+    /// dropped, so a large family costs one file's memory, not all of them at once.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn family_coverage(&self, family: &str) -> Vec<(u32, u32)> {
+        use skrifa::MetadataProvider;
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for path in self.family_paths(family) {
+            if !std::fs::metadata(&path).is_ok_and(|m| font_file_ok(&m)) {
+                continue;
+            }
+            let Ok(data) = std::fs::read(&path) else { continue };
+            let mut points: Vec<u32> = Vec::new();
+            for (i, ..) in enumerate_faces(&data) {
+                if let Ok(f) = skrifa::FontRef::from_index(&data, i) {
+                    points.extend(f.charmap().mappings().map(|(c, _)| c));
+                }
+            }
+            drop(data);
+            ranges = merge_ranges(ranges, ranges_of(points));
+        }
+        ranges
+    }
+
+    /// The cataloged files of `family`, sorted.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn family_paths(&self, family: &str) -> Vec<std::path::PathBuf> {
+        let cat = self.read_catalog();
+        let mut p: Vec<_> = cat.iter().filter(|c| c.family.eq_ignore_ascii_case(family)).map(|c| c.path.clone()).collect();
+        p.sort();
+        p.dedup();
+        p
+    }
+
+    /// The bytes of every cataloged file of `family`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn family_files(&self, family: &str) -> Vec<Vec<u8>> {
+        self.family_paths(family)
+            .iter()
+            .filter(|p| std::fs::metadata(p).is_ok_and(|m| font_file_ok(&m)))
+            .filter_map(|p| std::fs::read(p).ok())
+            .collect()
     }
 
     /// Resolve a family + style to a face, falling back to the closest style of the family, then to
@@ -1414,7 +1492,26 @@ impl FontDb {
         }
         for fam in SYSTEM_FALLBACKS {
             if !self.is_loaded(fam) && cataloged.iter().any(|f| f.eq_ignore_ascii_case(fam)) {
-                self.load_family(fam, &loading);
+                // A family read before and found not to draw `c` is not read again; one read now
+                // is kept loaded only when it draws `c` (UPS-15: a run of emoji loaded every CJK
+                // family, 600 MB, none of which drew them).
+                let key = fam.to_ascii_lowercase();
+                let known = self.sys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).coverage.get(&key).map(|r| in_ranges(r, c));
+                match known {
+                    Some(false) => continue,
+                    Some(true) => {
+                        self.load_family(fam, &loading);
+                    }
+                    None => {
+                        let ranges = self.family_coverage(fam);
+                        let draws = in_ranges(&ranges, c);
+                        self.sys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).coverage.insert(key, ranges);
+                        if !draws {
+                            continue;
+                        }
+                        self.load_family(fam, &loading);
+                    }
+                }
                 if covered(self) {
                     return true;
                 }
@@ -1648,6 +1745,26 @@ mod font_dir_tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
+
+    #[test]
+    fn fallback_coverage_ranges_merge_and_answer_lookups() {
+        assert_eq!(ranges_of(vec![5, 1, 2, 3, 9, 3]), [(1, 3), (5, 5), (9, 9)]);
+        assert_eq!(merge_ranges(vec![(1, 3), (10, 20)], vec![(4, 6), (15, 30), (40, 40)]), [(1, 6), (10, 30), (40, 40)]);
+        let r = [(0x41, 0x5a), (0x4e00, 0x9fff)];
+        assert!(in_ranges(&r, 'A') && in_ranges(&r, 'Z') && in_ranges(&r, '漢'));
+        assert!(!in_ranges(&r, 'a') && !in_ranges(&r, '\u{1f642}') && !in_ranges(&[], 'A'));
+    }
+
+    #[test]
+    fn a_family_coverage_is_read_without_loading_the_family() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let db = FontDb::with_font_dirs(vec![dir]);
+        db.ensure_catalog();
+        let ranges = db.family_coverage("DeckCraft Legacy");
+        assert!(in_ranges(&ranges, 'A'), "{ranges:?}");
+        assert!(!in_ranges(&ranges, '\u{1f642}'));
+        assert!(!db.is_loaded("DeckCraft Legacy"), "reading coverage keeps nothing loaded");
+    }
 
     #[test]
     fn duplicate_collection_offsets_do_not_consume_face_cap() {

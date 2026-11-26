@@ -563,7 +563,8 @@ fn slides_share_one_backdrop_raster_and_keep_their_pixels() {
     /// The image XObjects the export stores, one entry per distinct object: the pages that draw
     /// it, its filters, color channel, alpha channel (the SMask) and pixel size.
     fn images(p: &Presentation) -> Vec<(Vec<usize>, Vec<hayro_syntax::Filter>, Vec<u8>, Option<Vec<u8>>, (u32, u32))> {
-        let bytes = export(p, &opts(PageLayout::Slides)).expect("export");
+        // The slides drawn as pixels, which is what this test is about.
+        let bytes = export(p, &PdfOptions { vector: false, ..opts(PageLayout::Slides) }).expect("export");
         let pdf = hayro_syntax::Pdf::new(bytes).expect("pdf");
         let mut out: Vec<(String, Vec<usize>, Vec<hayro_syntax::Filter>, Vec<u8>, Option<Vec<u8>>, (u32, u32))> = Vec::new();
         for (n, page) in pdf.pages().iter().enumerate() {
@@ -741,4 +742,130 @@ fn huge_paper_and_long_notes_export_in_bounded_work() {
     Arc::make_mut(&mut p.slides[0]).notes = TextBody::from_text(&"ab ".repeat(20_000));
     let bytes = export(&p, &opts(PageLayout::Notes)).expect("export");
     assert!(bytes.starts_with(b"%PDF-"));
+}
+
+/// A noisy photo as a JPEG, `w` x `h` pixels (noise keeps it from compressing to nothing).
+#[cfg(not(target_arch = "wasm32"))]
+fn photo(w: u32, h: u32) -> Vec<u8> {
+    let mut seed = 0x2545_f491_u32;
+    let img = image::RgbImage::from_fn(w, h, |x, y| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        image::Rgb([(x * 255 / w) as u8, (y * 255 / h) as u8, (seed & 0x3f) as u8 + 96])
+    });
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80).encode_image(&img).expect("jpeg");
+    out
+}
+
+/// A picture shape showing `media` at `(x, y, w, h)` points.
+#[cfg(not(target_arch = "wasm32"))]
+fn picture(media: deckcraft_model::MediaId, x: f64, y: f64, w: f64, h: f64) -> deckcraft_model::Shape {
+    deckcraft_model::Shape {
+        xfrm: Some(deckcraft_model::Xfrm::new(x, y, w, h)),
+        kind: deckcraft_model::ShapeKind::Picture { fill: deckcraft_model::style::PictureFill { media, ..Default::default() } },
+        ..Default::default()
+    }
+}
+
+/// The image XObjects of a PDF: (width, height, filters).
+#[cfg(not(target_arch = "wasm32"))]
+fn pdf_images(bytes: &[u8]) -> Vec<(u32, u32, Vec<hayro_syntax::Filter>)> {
+    use hayro_syntax::object::{Dict, Number, Stream};
+    let pdf = hayro_syntax::Pdf::new(bytes.to_vec()).expect("pdf");
+    let mut out = Vec::new();
+    for page in pdf.pages().iter() {
+        let Some(xobjects) = page.raw().get::<Dict>(b"Resources").and_then(|r| r.get::<Dict>(b"XObject")) else { continue };
+        for key in xobjects.keys() {
+            let Some(stream) = xobjects.get::<Stream>(key) else { continue };
+            let dict = stream.dict();
+            if let (Some(w), Some(h)) = (dict.get::<Number>(b"Width"), dict.get::<Number>(b"Height")) {
+                out.push((w.as_f64() as u32, h.as_f64() as u32, stream.filters().into_vec()));
+            }
+        }
+    }
+    out
+}
+
+/// UPS-15: three slides with a photo each come out near the size of the photo, not as three
+/// print-resolution pictures of whole slides (15.8 MB for a 3-slide branded deck before); the
+/// photo is stored as its own JPEG, and the shapes and text as vectors.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn three_slides_with_a_photo_keep_their_artwork_as_vectors() {
+    let mut p = deck(3);
+    let jpeg = photo(1600, 1000);
+    let media = p.add_media("photo.jpg", "image/jpeg", jpeg.clone()).expect("media");
+    for slide in &mut p.slides {
+        let slide = Arc::make_mut(slide);
+        slide.shapes.push(picture(media, 60.0, 120.0, 480.0, 300.0));
+        slide.shapes.push(ph(deckcraft_model::PhType::Body, 560.0, 120.0, 340.0, 300.0, "A body of text beside the photo, drawn as vectors."));
+    }
+    let print = PdfOptions { dpi: 200.0, ..Default::default() };
+    let (vector, stats) = super::export_with_stats(&p, &print).expect("export");
+    let raster = export(&p, &PdfOptions { vector: false, ..print.clone() }).expect("export");
+    assert_eq!(stats.slide_rasters, 0, "no slide drawn whole as pixels");
+    let images = pdf_images(&vector);
+    assert!(
+        images.iter().any(|(w, h, f)| (*w, *h) == (1600, 1000) && f.contains(&hayro_syntax::Filter::DctDecode)),
+        "the photo is its own JPEG: {images:?}"
+    );
+    assert!(images.iter().all(|(w, h, _)| (*w, *h) == (1600, 1000)), "the photo is the only picture, no picture of a whole slide: {images:?}");
+    assert!(vector.len() < jpeg.len() + 200_000, "{} bytes for a {} byte photo", vector.len(), jpeg.len());
+    assert!(vector.len() * 4 < raster.len(), "vectors {} bytes, pixels {} bytes", vector.len(), raster.len());
+}
+
+/// UPS-15: a hostile slide (the largest slide size, full-slide shapes with blurred shadows, glow
+/// and soft edges) is drawn as vectors with every piece drawn as pixels bounded: no pixel buffer
+/// over 16 MB. Drawn whole as pixels, its blurred layers took 1 to 4 GB; the process's own peak
+/// is checked end to end by the CLI's `pdf_memory` test.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_hostile_slide_is_drawn_within_a_memory_ceiling() {
+    use deckcraft_model::style::{Effects, Fill, Glow, Shadow};
+    use deckcraft_model::{ColorRef, Rgba};
+    const CEILING: usize = 16 << 20;
+    let mut p = deck(1);
+    // 56 in, the largest side PowerPoint allows.
+    p.slide_size.width = 4032.0;
+    p.slide_size.height = 4032.0;
+    let red = ColorRef::rgb(Rgba::rgba(200, 30, 30, 255));
+    let shadow = Shadow {
+        color: ColorRef::rgb(Rgba::rgba(0, 0, 0, 160)),
+        blur: 60.0,
+        dist: 20.0,
+        dir: 45.0,
+        inner: false,
+        sx: 1.0,
+        sy: 1.0,
+        kx: 0.0,
+        ky: 0.0,
+        align: String::new(),
+        rotate_with_shape: true,
+    };
+    let effects = Effects {
+        outer_shadow: Some(shadow.clone()),
+        inner_shadow: Some(Shadow { inner: true, ..shadow }),
+        glow: Some(Glow { color: red.clone(), radius: 40.0 }),
+        soft_edge: Some(20.0),
+        ..Default::default()
+    };
+    let slide = Arc::make_mut(&mut p.slides[0]);
+    for i in 0..20 {
+        let o = f64::from(i % 40) * 10.0;
+        slide.shapes.push(deckcraft_model::Shape {
+            xfrm: Some(deckcraft_model::Xfrm::new(o, o, 4032.0 - 2.0 * o, 4032.0 - 2.0 * o)),
+            fill: Some(Fill::Solid { color: red.clone() }),
+            effects: Some(effects.clone()),
+            text: Some(TextBody::from_text(&"hostile text ".repeat(20))),
+            ..Default::default()
+        });
+    }
+    let (bytes, stats) = super::export_with_stats(&p, &PdfOptions { dpi: 600.0, ..Default::default() }).expect("export");
+    assert!(bytes.starts_with(b"%PDF-"));
+    assert_eq!(stats.slide_rasters, 0, "the slide is drawn as vectors, not whole as pixels");
+    assert!(stats.pieces > 0, "the blurred effects are drawn as pixels, piece by piece");
+    assert!(stats.largest_piece_bytes <= CEILING, "a piece drawn as pixels took {} bytes", stats.largest_piece_bytes);
+    assert!(stats.largest_recording_bytes <= deckcraft_render::MAX_RECORDING_BYTES);
 }

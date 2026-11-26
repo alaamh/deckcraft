@@ -367,6 +367,14 @@ pub fn decode_for(bytes: &Arc<Vec<u8>>, want: f64, adj: &PictureAdjust) -> Optio
     Some(pm)
 }
 
+/// The encoded picture a pixmap from [`decode_for`] was decoded from, when it was decoded as is
+/// (no recolouring): a vector back end can store the original bytes (a JPEG stays a JPEG) instead
+/// of the pixels. `None` when the pixmap is not (or no longer) in the cache.
+pub fn source_of(pm: &Arc<Pixmap>) -> Option<Arc<Vec<u8>>> {
+    let plain = adjust_key(&PictureAdjust::default());
+    with(|c| c.map.iter().find(|(key, e)| key.2 == plain && Arc::ptr_eq(&e.pm, pm)).map(|(_, e)| e._bytes.clone()))
+}
+
 /// Straight RGBA to a premultiplied pixmap.
 fn pixmap(img: &image::RgbaImage) -> Option<Arc<Pixmap>> {
     let (w, h) = img.dimensions();

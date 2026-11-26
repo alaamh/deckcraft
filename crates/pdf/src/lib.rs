@@ -13,6 +13,8 @@
 
 use std::collections::HashMap;
 
+mod vector;
+
 use craft_pdf::write::{self, Metadata, Writer, backend as krilla};
 
 use deckcraft_fonts::FontDb;
@@ -73,6 +75,9 @@ pub struct PdfOptions {
     pub include_hidden: bool,
     /// Invisible real-text layer (search, select, copy).
     pub text_layer: bool,
+    /// Slide artwork as PDF vectors (paths, gradients, pictures), with only effects a PDF cannot
+    /// draw as pictures; `false` draws each slide as pixels at `dpi`.
+    pub vector: bool,
     /// Thin frame around each slide (notes/handouts).
     pub frame_slides: bool,
     /// Document title (defaults to the presentation title).
@@ -89,6 +94,7 @@ impl Default for PdfOptions {
             slides: None,
             include_hidden: false,
             text_layer: true,
+            vector: true,
             frame_slides: true,
             title: None,
             paper: (612.0, 792.0),
@@ -128,6 +134,12 @@ pub fn notes_slide_box(paper: (f64, f64), aspect: f64) -> Rect {
 
 /// Export `pres` as PDF bytes.
 pub fn export(pres: &Presentation, opts: &PdfOptions) -> Result<Vec<u8>> {
+    write::guard(|| export_inner(pres, opts).map(|(bytes, _)| bytes))
+}
+
+/// [`export`], with what the export measured (pixel buffers, pieces drawn as pixels).
+#[cfg(test)]
+fn export_with_stats(pres: &Presentation, opts: &PdfOptions) -> Result<(Vec<u8>, vector::Stats)> {
     write::guard(|| export_inner(pres, opts))
 }
 
@@ -158,7 +170,7 @@ fn build_outline(pres: &Presentation, pages: &[Vec<(usize, Rect)>]) -> Outline {
     outline
 }
 
-fn export_inner(pres: &Presentation, opts: &PdfOptions) -> Result<Vec<u8>> {
+fn export_inner(pres: &Presentation, opts: &PdfOptions) -> Result<(Vec<u8>, vector::Stats)> {
     let slides: Vec<usize> = match &opts.slides {
         Some(v) => v.iter().copied().filter(|i| *i < pres.slides.len()).collect(),
         None => (0..pres.slides.len()).filter(|i| opts.include_hidden || !pres.slides[*i].hidden).collect(),
@@ -178,7 +190,8 @@ fn export_inner(pres: &Presentation, opts: &PdfOptions) -> Result<Vec<u8>> {
     let pdf = writer.document_mut();
 
     let (sw, sh) = (pres.slide_size.width.max(1.0), pres.slide_size.height.max(1.0));
-    let mut ex = Exporter { pres, opts, fonts: HashMap::new(), backdrops: Backdrops::default() };
+    let mut ex =
+        Exporter { pres, opts, fonts: HashMap::new(), backdrops: Backdrops::default(), pictures: Default::default(), stats: Default::default() };
     // Page plan: per page, the slides on it with their boxes (page points).
     let pages = plan_pages(pres, opts, &slides, sw, sh);
     // Bookmarks and slide → page lookup for internal links.
@@ -224,7 +237,8 @@ fn export_inner(pres: &Presentation, opts: &PdfOptions) -> Result<Vec<u8>> {
         }
         page.finish();
     }
-    writer.finish().map_err(Into::into)
+    let stats = ex.stats;
+    Ok((writer.finish()?, stats))
 }
 
 /// A notes-size master's rect of placeholder `kind`, scaled to a page of `paper` points.
@@ -388,6 +402,8 @@ struct Exporter<'a> {
     opts: &'a PdfOptions,
     fonts: HashMap<u32, Font>,
     backdrops: Backdrops,
+    pictures: vector::Pictures,
+    stats: vector::Stats,
 }
 
 fn tf(a: Affine) -> Transform {
@@ -491,8 +507,11 @@ impl Backdrops {
     }
 }
 
-/// Most pixels one slide raster may have; it is RGBA, and the backdrop and the content are two rasters.
-const MAX_RASTER_PIXELS: f64 = 64_000_000.0;
+/// Most pixels one slide raster may have: a 13.33 x 7.5 in slide at 200 dpi (4 million). It is
+/// RGBA, the backdrop and the content are two rasters, and each blurred effect (shadow, glow,
+/// soft edge) makes the renderer hold more buffers of that size: a 56 in slide of blurred shapes
+/// at 16 million pixels took 4 GB (UPS-15).
+const MAX_RASTER_PIXELS: f64 = 4_200_000.0;
 
 /// Most ruled note lines one handout area gets (a letter page holds about 30).
 const MAX_NOTE_LINES: usize = 500;
@@ -523,13 +542,52 @@ impl Exporter<'_> {
         let scale = raster_scale(b.width(), (sw, sh), self.opts.dpi);
         // One clock reading for the raster and the text layer, so a date field cannot differ between them.
         let ropts = RenderOpts { scale, threads: 4, now: deckcraft_text::datetime::DateTime::now_local(), ..Default::default() };
+        // The artwork as vectors (paths, gradients, pictures), with only what a PDF cannot draw
+        // (blurred effects) as small pictures; the whole slide as pixels when that fails.
+        let vector = self.opts.vector && self.vector_slide(s, i, b, &ropts);
+        if !vector {
+            self.raster_slide(s, i, b, &ropts);
+        }
+        self.frame_and_text(s, i, b, k, &ropts)
+    }
+
+    /// Slide `i` recorded and replayed as PDF drawing into `b`; `false` (nothing drawn) when the
+    /// recording is incomplete or holds what a PDF group cannot.
+    fn vector_slide(&mut self, s: &mut Surface, i: usize, b: Rect, ropts: &RenderOpts) -> bool {
+        let pres = self.pres;
+        let Some(recording) = deckcraft_render::record_slide(pres, i, ropts) else { return false };
+        if !recording.is_complete() || recording.width == 0 || recording.height == 0 {
+            return false;
+        }
+        let (sw, sh) = (pres.slide_size.width.max(1.0), pres.slide_size.height.max(1.0));
+        let k = b.width() / sw;
+        let to_page = Affine::translate((b.x0, b.y0)) * Affine::scale(k / ropts.scale.max(1e-9));
+        let canvas = Rect::new(0.0, 0.0, sw * ropts.scale, sh * ropts.scale);
+        // A PDF viewer does not clip a page's drawing to the slide box on a handout: the slide is.
+        let Some(clip) = to_path(&kurbo::Shape::to_path(&b, 0.1)) else { return false };
+        s.push_clip_path(&clip, &krilla::paint::FillRule::NonZero);
+        // White under the slide, as the pixel export's backdrop is composited onto white.
+        s.set_fill(Some(grey(0xff, 1.0)));
+        s.draw_path(&clip);
+        s.set_fill(None);
+        let mut replay = vector::Replay { pictures: &mut self.pictures, stats: &mut self.stats, to_page, canvas };
+        let drawn = replay.draw(s, &recording).is_ok();
+        s.pop();
+        drawn
+    }
+
+    /// Slide `i` as pixels into `b`: the backdrop and the content, two pictures.
+    fn raster_slide(&mut self, s: &mut Surface, i: usize, b: Rect, ropts: &RenderOpts) {
+        let pres = self.pres;
+        self.stats.slide_rasters += 1;
         // Two rasters per slide: the backdrop (background, master and layout graphics) is the same
         // on every slide that shares its layout, so the writer stores it once, and the slide's own
         // shapes draw over it (#845).
-        let mut back = deckcraft_render::render_slide_part(pres, i, deckcraft_render::SlidePart::Backdrop, &ropts);
+        let mut back = deckcraft_render::render_slide_part(pres, i, deckcraft_render::SlidePart::Backdrop, ropts);
         opaque(&mut back.pixels);
-        let front = deckcraft_render::render_slide_part(pres, i, deckcraft_render::SlidePart::Content, &ropts);
+        let front = deckcraft_render::render_slide_part(pres, i, deckcraft_render::SlidePart::Content, ropts);
         let (w, h) = (back.width, back.height);
+        self.stats.largest_slide_raster_bytes = self.stats.largest_slide_raster_bytes.max(back.pixels.len()).max(front.pixels.len());
         if w > 0
             && h > 0
             && let Some(size) = Size::from_wh(b.width() as f32, b.height() as f32)
@@ -548,6 +606,11 @@ impl Exporter<'_> {
             }
             s.pop();
         }
+    }
+
+    /// The frame around a slide on a notes or handout page, and the slide's invisible text.
+    fn frame_and_text(&mut self, s: &mut Surface, i: usize, b: Rect, k: f64, ropts: &RenderOpts) -> Result<()> {
+        let pres = self.pres;
         if self.opts.frame_slides && self.opts.layout != PageLayout::Slides {
             let p = kurbo::Shape::to_path(&b, 0.1);
             if let Some(path) = to_path(&p) {
@@ -563,10 +626,9 @@ impl Exporter<'_> {
         }
         if self.opts.text_layer {
             let view = Affine::translate((b.x0, b.y0)) * Affine::scale(k);
-            for pt in deckcraft_render::place_slide_with(pres, i, &ropts).texts {
+            for pt in deckcraft_render::place_slide_with(pres, i, ropts).texts {
                 self.text_layer(s, &pt, view, false)?;
             }
-            let _ = sh;
         }
         Ok(())
     }
