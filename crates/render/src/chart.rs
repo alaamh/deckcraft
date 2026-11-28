@@ -1511,6 +1511,21 @@ mod tests {
         assert!(cells_over_budget(usize::MAX, 2));
     }
 
+    /// A pie or doughnut legend shows each slice's own colour (`c:dPt`), as the slices do.
+    #[test]
+    fn pie_and_doughnut_legends_take_the_slice_colours() {
+        let p = deckcraft_model::Presentation::default();
+        let rctx = Ctx::for_slide(&p, &p.slides[0]).unwrap();
+        let brand = Rgba { r: 0x12, g: 0x34, b: 0x56, a: 0xff };
+        for kind in [ChartType::Pie, ChartType::Doughnut] {
+            let mut c = Chart::sample(kind);
+            c.series[0].point_fills = vec![(1, Fill::Solid { color: ColorRef::rgb(brand) })];
+            let items = build_legend_items(&rctx, &c, true, false);
+            assert_eq!(items[1].1, Paint::Color(brand), "{kind:?}: the second entry is the second slice's colour");
+            assert_eq!(items[0].1, Paint::Color(series_color(&rctx, &c, 0)), "{kind:?}: a slice without its own colour keeps the palette's");
+        }
+    }
+
     #[test]
     fn tiny_data_gets_several_ticks() {
         let sc = deckcraft_model::chart::axis_scale(1e-13, 5e-13, None, None, None, 8, true);
