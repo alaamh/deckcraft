@@ -36,7 +36,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "file.save", "Save", ["File"], Some("Cmd+S"), "{path?, format?: deckcraft|pptx}", has_doc, save),
         cmd!(noundo "file.saveAs", "Save As…", ["File"], Some("Cmd+Shift+S"), "{path, format?}", has_doc, save_as),
         cmd!(noundo "file.saveTemplate", "Save as Template…", ["File"], None, "{path}", has_doc, save_as),
-        cmd!(query "file.saveBytes", "Save to Data", [], None, "{format?: deckcraft|pptx} → {data: base64}", has_doc, save_bytes_cmd),
+        cmd!(query "file.saveBytes", "Save to Data", [], None, "{format?: deckcraft|pptx, slide?: index|\"current\"} → {data: base64, bytes, slides?: 1 (one slide saved alone)}", has_doc, save_bytes_cmd),
         cmd!(noundo "file.export", "Export…", ["File"], None, "{path, format?: png|jpeg|pptx|deckcraft|outline|txt|rtf|pdf|gif (else by path), slide?: index, all?: bool, scale?: px per pt, layout?: slides|notes|handouts (pdf), perPage?: 1|2|3|4|6|9, paper?: letter|a4|legal|a3 (pdf), orientation?: portrait|landscape (pdf), dpi?, slides?: [index]|range (\"1-3,5\"), includeHidden?, textLayer?, vector?: bool (pdf; false draws each slide as pixels at dpi), frame?, transparentBackground?: bool (png: leave the slide background out), width?: px 16-3840|small|medium|large|extraLarge (gif), secondsPerSlide?: 0.1-600 (gif; 5), loop?: bool (gif; true: forever)} → {path, bytes} or {files} (png, jpeg); gif adds frames, width, height, secondsPerSlide", has_doc, export),
         cmd!(
             query "file.info",
@@ -628,8 +628,42 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn save_bytes_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let format = str_param(p, "format").unwrap_or("deckcraft");
-    let bytes = save_bytes(&s.doc()?.doc, format)?;
-    Ok(json!({"data": base64_encode(&bytes), "bytes": bytes.len()}))
+    let st = s.doc()?;
+    let Some(slide) = p.get("slide").filter(|v| !v.is_null()) else {
+        let bytes = save_bytes(&st.doc, format)?;
+        return Ok(json!({"data": base64_encode(&bytes), "bytes": bytes.len()}));
+    };
+    // One slide as a presentation of its own: the current one ("current") or one by its index.
+    let index = match slide {
+        Value::String(w) if w == "current" => st.selection.slide,
+        v => v.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad("file.saveBytes", "`slide` is a slide index or \"current\""))?,
+    };
+    let one = only_slide(&st.doc, index).ok_or_else(|| bad("file.saveBytes", format!("no slide {index}")))?;
+    let bytes = save_bytes(&one, format)?;
+    Ok(json!({"data": base64_encode(&bytes), "bytes": bytes.len(), "slides": 1}))
+}
+
+/// A copy of `doc` that holds slide `index` alone, with its layouts, masters, theme and media:
+/// the sections and custom shows keep only that slide (an empty one is left out), and the show
+/// plays it. `None` when there is no such slide.
+pub fn only_slide(doc: &Presentation, index: usize) -> Option<Presentation> {
+    let slide = doc.slides.get(index)?.clone();
+    let id = slide.id;
+    let mut one = doc.clone();
+    one.slides = vec![slide];
+    for sec in &mut one.sections {
+        sec.slides.retain(|x| *x == id);
+    }
+    one.sections.retain(|sec| !sec.slides.is_empty());
+    for show in &mut one.custom_shows {
+        show.slides.retain(|x| *x == id);
+    }
+    one.custom_shows.retain(|show| !show.slides.is_empty());
+    one.show.range = None;
+    if one.show.custom_show.as_ref().is_some_and(|name| !one.custom_shows.iter().any(|c| &c.name == name)) {
+        one.show.custom_show = None;
+    }
+    Some(one)
 }
 
 /// `scale` for rendering `doc`'s slides to an image: within 0.01–16, and small enough that the
