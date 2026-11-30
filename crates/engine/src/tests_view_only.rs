@@ -402,3 +402,36 @@ fn a_let_through_command_that_would_change_the_presentation_is_put_back() {
     s.execute("selection.select", &json!({"id": bare})).unwrap();
     assert_eq!(s.doc().unwrap().selection.shapes.len(), 1);
 }
+
+/// One slide of a view-only presentation saved as a presentation of its own (`file.saveBytes`
+/// with `slide`): a host's "Download this slide" for a perfect paste into PowerPoint. The copy
+/// holds that slide alone, with its look; the presentation shown is not changed.
+#[test]
+fn one_slide_saves_as_a_presentation_of_its_own() {
+    let (mut s, _) = locked();
+    let before = presentation(&s);
+    let count = before.slides.len();
+    assert!(count > 1, "the sample has several slides");
+    s.execute("slide.go", &json!({"index": 1})).unwrap();
+    let wanted = s.execute("slide.inspect", &json!({})).unwrap();
+    // The current slide ("current"), and any slide by its index.
+    for p in [json!({"format": "pptx", "slide": "current"}), json!({"format": "pptx", "slide": 1})] {
+        let out = s.execute("file.saveBytes", &p).unwrap();
+        assert_eq!(out["slides"], json!(1), "{p}: {out}");
+        let data = out["data"].as_str().unwrap().to_string();
+        let mut copy = Session::new();
+        copy.execute("file.openBytes", &json!({"name": "One.pptx", "data": data})).unwrap();
+        let doc = presentation(&copy);
+        assert_eq!(doc.slides.len(), 1, "{p}");
+        assert_eq!(doc.slide_size, before.slide_size);
+        let got = copy.execute("slide.inspect", &json!({})).unwrap();
+        assert_eq!(got["shapes"].as_array().map(Vec::len), wanted["shapes"].as_array().map(Vec::len), "{p}");
+    }
+    // Out of range, or not a slide: refused, never the whole presentation.
+    assert!(s.execute("file.saveBytes", &json!({"format": "pptx", "slide": count})).is_err());
+    assert!(s.execute("file.saveBytes", &json!({"format": "pptx", "slide": "all"})).is_err());
+    // Without `slide`, the whole presentation as before, with no `slides` count.
+    let whole = s.execute("file.saveBytes", &json!({"format": "pptx"})).unwrap();
+    assert!(whole.get("slides").is_none());
+    assert!(presentation(&s) == before, "saving one slide changed the presentation");
+}
