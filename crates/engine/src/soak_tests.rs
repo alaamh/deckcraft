@@ -11,10 +11,22 @@ use serde_json::{Value, json};
 
 use crate::{EngineError, Session, command_specs, sample};
 
-/// Commands that touch the file system, other windows or real time; the soak drives the rest.
+/// Commands that touch the file system, other windows or real time; the soak drives the rest. The
+/// view-only lock too: drawn by chance it would leave every later step refused
+/// (`view_only_soak` locks on purpose).
 fn skipped(id: &str) -> bool {
-    matches!(id, "file.close" | "file.open" | "file.save" | "file.saveAs" | "file.export" | "file.saveTemplate" | "file.openBytes" | "file.new")
-        || id.starts_with("window.")
+    matches!(
+        id,
+        "file.close"
+            | "file.open"
+            | "file.save"
+            | "file.saveAs"
+            | "file.export"
+            | "file.saveTemplate"
+            | "file.openBytes"
+            | "file.new"
+            | "file.viewOnly"
+    ) || id.starts_with("window.")
         || id.starts_with("show.")
         || id.starts_with("media.")
 }
