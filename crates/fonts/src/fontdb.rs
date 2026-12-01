@@ -474,8 +474,37 @@ fn file_face_coverage(path: &std::path::Path, index: u32) -> Option<Vec<(u32, u3
     let bytes = read_at(u64::from(offset), length)?;
     let cmap = Cmap::read(FontData::new(&bytes)).ok()?;
     let (_, _, subtable) = cmap.best_subtable()?;
-    // A code point mapped to glyph 0 (the format 4 end marker, U+FFFF) draws nothing.
-    Some(ranges_of(subtable.iter().filter(|(_, glyph)| glyph.to_u32() != 0).map(|(c, _)| c).collect()))
+    Some(subtable_ranges(&subtable))
+}
+
+/// The last Unicode code point: a `cmap` group past it maps nothing a text can hold.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_CODE_POINT: u32 = char::MAX as u32;
+
+/// The characters `cmap` subtable `subtable` maps to a glyph other than 0 (a code point mapped to
+/// glyph 0, as the format 4 end marker U+FFFF is, draws nothing), as sorted ranges. Formats 12 and
+/// 13 are read group by group, each cut at [`MAX_CODE_POINT`], never one code point at a time: a
+/// hostile group can span the whole 32-bit range. The number of groups is what the table's bytes
+/// hold, which the caller bounds. The other formats map 16-bit codes or a bounded array.
+#[cfg(not(target_arch = "wasm32"))]
+fn subtable_ranges(subtable: &skrifa::raw::tables::cmap::CmapSubtable<'_>) -> Vec<(u32, u32)> {
+    use skrifa::raw::tables::cmap::CmapSubtable;
+    let clamp = |start: u32, end: u32| (start <= end.min(MAX_CODE_POINT)).then_some((start, end.min(MAX_CODE_POINT)));
+    let groups: Vec<(u32, u32)> = match subtable {
+        CmapSubtable::Format12(t) => t
+            .groups()
+            .iter()
+            // Only the group's first code point maps to its start glyph.
+            .filter_map(|g| clamp(g.start_char_code().saturating_add(u32::from(g.start_glyph_id() == 0)), g.end_char_code()))
+            .collect(),
+        CmapSubtable::Format13(t) => {
+            t.groups().iter().filter(|g| g.glyph_id() != 0).filter_map(|g| clamp(g.start_char_code(), g.end_char_code())).collect()
+        }
+        other => {
+            return ranges_of(other.iter().filter(|(c, glyph)| glyph.to_u32() != 0 && *c <= MAX_CODE_POINT).map(|(c, _)| c).collect());
+        }
+    };
+    merge_ranges(Vec::new(), groups)
 }
 
 /// Does face `index` of `data` carry colour glyph tables?
@@ -1631,6 +1660,57 @@ mod font_dir_tests {
         std::fs::write(&junk, b"not a font at all").unwrap();
         assert_eq!(file_face_coverage(&junk, 0), None);
         let _ = std::fs::remove_file(junk);
+    }
+
+    /// A font file holding only a `cmap` table with one format 12 subtable of `groups`
+    /// (start, end, first glyph): enough for [`file_face_coverage`], which reads nothing else.
+    fn cmap12_font(groups: &[(u32, u32, u32)]) -> Vec<u8> {
+        let mut sub = Vec::new();
+        sub.extend(12u16.to_be_bytes());
+        sub.extend(0u16.to_be_bytes());
+        sub.extend((16 + 12 * groups.len() as u32).to_be_bytes());
+        sub.extend(0u32.to_be_bytes());
+        sub.extend((groups.len() as u32).to_be_bytes());
+        for (start, end, glyph) in groups {
+            sub.extend(start.to_be_bytes());
+            sub.extend(end.to_be_bytes());
+            sub.extend(glyph.to_be_bytes());
+        }
+        let mut cmap = Vec::new();
+        cmap.extend(0u16.to_be_bytes());
+        cmap.extend(1u16.to_be_bytes());
+        cmap.extend(3u16.to_be_bytes());
+        cmap.extend(10u16.to_be_bytes());
+        cmap.extend(12u32.to_be_bytes());
+        cmap.extend(sub);
+        let mut font = Vec::new();
+        font.extend(0x0001_0000u32.to_be_bytes());
+        font.extend(1u16.to_be_bytes());
+        font.extend([0u8; 6]);
+        font.extend(*b"cmap");
+        font.extend(0u32.to_be_bytes());
+        font.extend(28u32.to_be_bytes());
+        font.extend((cmap.len() as u32).to_be_bytes());
+        font.extend(cmap);
+        font
+    }
+
+    /// F2 (review of the port): a format 12 group past the last code point, or one that spans
+    /// nearly the whole 32-bit range, is cut at U+10FFFF and read as ranges, never one code point
+    /// at a time (a hostile group from 0 to 0xFFFFFFFE would be 4.3 billion entries).
+    #[test]
+    fn a_hostile_cmap_group_is_bounded_to_unicode() {
+        let dir = std::env::temp_dir().join(format!("deckcraft-cmap12-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("groups.ttf");
+        std::fs::write(&path, cmap12_font(&[(0x41, 0x41, 1), (0x10_FFF0, 0x11_0010, 2)])).unwrap();
+        assert_eq!(file_face_coverage(&path, 0), Some(vec![(0x41, 0x41), (0x10_FFF0, 0x10_FFFF)]));
+        std::fs::write(&path, cmap12_font(&[(0x20, 0xFFFF_FFFE, 1)])).unwrap();
+        assert_eq!(file_face_coverage(&path, 0), Some(vec![(0x20, 0x10_FFFF)]));
+        // A group that maps to the missing glyph draws nothing.
+        std::fs::write(&path, cmap12_font(&[(0x41, 0x41, 1), (0x42, 0x42, 0)])).unwrap();
+        assert_eq!(file_face_coverage(&path, 0), Some(vec![(0x41, 0x41)]));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// UPS-15: a fallback family that does not draw the character is not loaded for it. Before,
