@@ -66,12 +66,20 @@ pub fn refusal(s: &Session, spec: &CommandSpec, params: &Value) -> Option<&'stat
         return Some(VIEW_ONLY);
     }
     if WRITES_A_FILE.contains(&id)
-        && let (Some(target), Some(own)) = (params.get("path").and_then(Value::as_str), s.active().and_then(own_file))
-        && crate::io::same_file(target, own)
+        && let Some(target) = params.get("path").and_then(Value::as_str)
+        && writes_locked_file(s, target)
     {
         return Some(VIEW_ONLY);
     }
     None
+}
+
+/// Whether writing `target` would write a file the lock keeps: the active presentation's own,
+/// or any file a presentation of the session had under the lock ([`Session::view_only_files`]),
+/// so a Save As copy, which moves the presentation's own path, never frees its original.
+pub fn writes_locked_file(s: &Session, target: &str) -> bool {
+    s.active().and_then(own_file).is_some_and(|own| crate::io::same_file(target, own))
+        || s.view_only_files().iter().any(|locked| crate::io::same_file(target, locked))
 }
 
 /// The presentation's own file, if it has one.

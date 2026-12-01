@@ -336,6 +336,23 @@ fn save_and_a_save_as_over_the_presentation_are_refused_a_copy_is_not() {
     assert!(std::fs::metadata(&copy).is_ok());
     refused(&mut s, "file.save", json!({}));
     refused(&mut s, "slide.new", json!({}));
+    // The copy moved the presentation's path; its original file stays locked by every route.
+    refused(&mut s, "file.export", json!({"path": own_s, "format": "pdf"}));
+    refused(&mut s, "file.export", json!({"path": own_s, "format": "pptx"}));
+    refused(&mut s, "file.saveAs", json!({"path": own_s}));
+    refused(&mut s, "file.saveTemplate", json!({"path": own_s}));
+    refused(&mut s, "file.saveAs", json!({"path": other_spelling}));
+    assert_eq!(std::fs::read(&own).unwrap(), on_disk, "the original file was written after a Save As copy");
+    // And a file opened after the lock is locked from the start.
+    let later = dir.join("Later.pptx");
+    let mut writer = Session::new();
+    sample::open_sample(&mut writer).unwrap();
+    writer.execute("file.saveAs", &json!({"path": later.to_string_lossy()})).unwrap();
+    let later_bytes = std::fs::read(&later).unwrap();
+    s.execute("file.open", &json!({"path": later.to_string_lossy()})).unwrap();
+    s.execute("file.saveAs", &json!({"path": dir.join("Later copy.pptx").to_string_lossy()})).unwrap();
+    refused(&mut s, "file.export", json!({"path": later.to_string_lossy(), "format": "pdf"}));
+    assert_eq!(std::fs::read(&later).unwrap(), later_bytes);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -417,11 +434,19 @@ fn the_text_hosts_replacements_change_nothing() {
         crate::TextReplaceKind::Committed,
         crate::TextReplaceKind::Deleted,
     ] {
+        let history = s.doc().unwrap().history.undo.len();
+        // Refused by the text host's own guard, before any edit is tried (not only by
+        // `Session::edit` underneath, which would answer for "edit").
         match s.replace_text_range(0..1, "x", kind) {
-            Err(EngineError::Disabled(_, why)) => assert_eq!(why, LOCKED, "{kind:?}"),
+            Err(EngineError::Disabled(at, why)) => {
+                assert_eq!(at, "text.replaceRange", "{kind:?}");
+                assert_eq!(why, LOCKED, "{kind:?}");
+            }
             other => panic!("{kind:?} must be refused as view only, got {other:?}"),
         }
         assert!(presentation(&s) == before, "{kind:?} changed the presentation");
+        assert_eq!(s.doc().unwrap().history.undo.len(), history, "{kind:?} left an undo step");
+        assert!(s.doc().unwrap().composition.is_none(), "{kind:?} left a composition");
     }
 }
 

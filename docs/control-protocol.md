@@ -97,7 +97,9 @@ returns `"actions": []`.
 
 A host that shows a presentation to someone who may only read it runs the `file.viewOnly`
 engine command once, after the presentation opened (through `engine.execute`, or
-`window.deckcraft.execute("file.viewOnly", {})` in the web build):
+`window.deckcraft.execute("file.viewOnly", {})` in the web build; a framing parent on another
+origin, which cannot reach `window.deckcraft`, adds `viewOnly` to the app's URL instead, and the
+lock is on before the first file opens):
 
 ```json
 {"id": 3, "method": "engine.execute", "params": {"command": "file.viewOnly", "params": {}}}
@@ -106,7 +108,9 @@ engine command once, after the presentation opened (through `engine.execute`, or
 It answers `{"viewOnly": true}`. From then on every command that changes a presentation is
 refused with the reason "the presentation is view only",
 as are typing, paste, dropped files, pointer drags, undo and redo of earlier edits, Save, and a
-Save As or export over the presentation's own file; the ribbon greys those commands and stays
+Save As or export over the presentation's own file, or over any file a presentation of the
+session had under the lock (a Save As under a new name is a copy and never frees the original
+file, by path or, in the web build, by name); the ribbon greys those commands and stays
 on screen. Reading, selecting, copying, find, moving between slides, zoom, the slide show,
 printing, exporting and a Save As under a new name still work. `engine.commands` reports each
 refused command with `enabled: false` and that reason.

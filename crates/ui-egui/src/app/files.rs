@@ -969,32 +969,37 @@ impl SlideApp {
     }
 
     /// Under the view-only lock (`deckcraft_engine::view_only`), the file a save would write over
-    /// the presentation's own: a Save of it (`plain_save`), or a Save As or export named as its
-    /// file, which the page that keeps the files would store in its place. `None` when the lock is
-    /// off or the files are copies under other names.
+    /// the presentation's: a Save of it (`plain_save`), or a Save As or export named as its file
+    /// or as any file the lock keeps ([`Session::view_only_files`](deckcraft_engine::Session::view_only_files),
+    /// the name the page sent included, after a Save As copy moved the presentation's own), which
+    /// the page that keeps the files would store in its place. `None` when the lock is off or the
+    /// files are copies under other names.
     fn view_only_overwrites(&self, uid: u64, files: &[(String, Vec<u8>)], plain_save: bool) -> Option<String> {
         if !self.session.view_only() {
             return None;
         }
+        let name_of = |p: &str| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned());
         let doc = self.session.documents().iter().find(|d| d.uid == uid);
-        let own = doc.and_then(|d| d.path.as_deref()).and_then(|p| Path::new(p).file_name()).map(|n| n.to_string_lossy().into_owned());
+        let own = doc.and_then(|d| d.path.as_deref()).and_then(name_of);
         let first = files.first().map(|(name, _)| name.clone()).unwrap_or_default();
         if plain_save {
             return Some(own.unwrap_or(first));
         }
-        files.iter().map(|(name, _)| name).find(|name| own.as_deref() == Some(name.as_str())).cloned()
+        let locked: Vec<String> = own.into_iter().chain(self.session.view_only_files().iter().filter_map(|p| name_of(p))).collect();
+        files.iter().map(|(name, _)| name).find(|name| locked.iter().any(|l| l == *name)).cloned()
     }
 
-    /// Under the view-only lock, whether the file a picker chose is the presentation's own.
+    /// Under the view-only lock, whether the file a picker chose is the presentation's own or
+    /// any file the lock keeps.
     fn view_only_picked_own(&self, uid: u64, path: &Path) -> bool {
-        self.session.view_only()
-            && self
-                .session
-                .documents()
-                .iter()
-                .find(|d| d.uid == uid)
-                .and_then(|d| d.path.as_deref())
-                .is_some_and(|own| deckcraft_engine::io::same_file(&path.to_string_lossy(), own))
+        if !self.session.view_only() {
+            return false;
+        }
+        let target = path.to_string_lossy();
+        let own = self.session.documents().iter().find(|d| d.uid == uid).and_then(|d| d.path.as_deref());
+        own.into_iter()
+            .chain(self.session.view_only_files().iter().map(String::as_str))
+            .any(|locked| deckcraft_engine::io::same_file(&target, locked))
     }
 
     fn finish_save(&mut self, transfer: SaveTransfer, picked: Picked) {
