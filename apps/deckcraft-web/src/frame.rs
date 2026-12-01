@@ -85,6 +85,14 @@ pub fn framed_by(expected: &str, ancestor: Option<&str>) -> bool {
     ancestor.is_none_or(|a| a == expected)
 }
 
+/// Whether the page's URL query (`location.search`) asks for the view-only lock: a `viewOnly`
+/// parameter, whatever its value. A parent on another origin cannot reach `window.deckcraft` to
+/// run `file.viewOnly`, so it names the lock in the URL it frames; the app turns it on before the
+/// first file opens. Nothing in the URL turns it off (`viewOnly=0` still locks).
+pub fn view_only_requested(query: &str) -> bool {
+    query.strip_prefix('?').unwrap_or(query).split('&').any(|pair| pair.split('=').next() == Some("viewOnly"))
+}
+
 #[cfg(target_arch = "wasm32")]
 pub use web::connect;
 
@@ -278,6 +286,18 @@ mod tests {
         assert!(OUTGOING.contains(&"opened"), "the document-shown message");
         for kind in OUTGOING {
             assert!(!heard("deckcraft", &format!("deckcraft:{kind}")), "{kind} would echo");
+        }
+    }
+
+    #[test]
+    fn the_view_only_flag_locks_and_nothing_in_the_url_unlocks() {
+        for query in
+            ["?host=frame&origin=https%3A%2F%2Fask.example.org&viewOnly", "?viewOnly=1", "?viewOnly=0", "?viewOnly=false&x", "?a=1&viewOnly="]
+        {
+            assert!(view_only_requested(query), "{query}: any viewOnly asks for the lock");
+        }
+        for query in ["", "?", "?host=frame&origin=https%3A%2F%2Fa.example", "?viewonly", "?author=viewOnly", "?xviewOnly=1", "#viewOnly"] {
+            assert!(!view_only_requested(query), "{query}");
         }
     }
 

@@ -103,6 +103,11 @@ pub fn start() {
                     } else if let Err(e) = app.run("file.new", serde_json::json!({})) {
                         log::error!("new presentation: {e}");
                     }
+                    // `viewOnly` in the URL (any host mode, `?host=frame` included): the view-only
+                    // lock before any file the page sends opens; an app that can't lock doesn't start.
+                    if crate::frame::view_only_requested(&query()) {
+                        app.run("file.viewOnly", serde_json::json!({})).map_err(std::io::Error::other)?;
+                    }
                     if query_has("show") {
                         app.start_show(0, false);
                     }
