@@ -207,6 +207,20 @@ fn a_save_as_under_the_pages_name_in_another_case_never_reaches_the_page() {
     }
 }
 
+/// Two spellings of one accented name (composed `é`, and `e` with a combining accent), in
+/// either case, are the same file to a host's store: the lock's name check says so.
+#[test]
+fn the_save_name_check_folds_case_and_unicode_normalisation() {
+    let composed = "Caf\u{e9} r\u{e9}sum\u{e9}.pptx";
+    let decomposed = "Cafe\u{301} re\u{301}sume\u{301}.pptx";
+    assert_ne!(composed, decomposed);
+    assert!(crate::app::files::same_file_name(composed, decomposed));
+    assert!(crate::app::files::same_file_name(composed, &decomposed.to_uppercase()));
+    assert!(crate::app::files::same_file_name("Lecture 3.PPTX", "lecture 3.pptx"));
+    assert!(!crate::app::files::same_file_name("Caf\u{e9}.pptx", "Cafe.pptx"), "an accent still counts");
+    assert!(!crate::app::files::same_file_name("Lecture 3.pptx", "Lecture 3.deckcraft"));
+}
+
 /// The same saves unlocked reach the page, so their absence above is the lock's.
 #[test]
 fn unlocked_save_and_save_as_reach_the_page() {

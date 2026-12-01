@@ -356,10 +356,28 @@ fn save_and_a_save_as_over_the_presentation_are_refused_a_copy_is_not() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A presentation opened by a relative path, locked, then copied with Save As: a later change of
-/// the working directory must not free its original file (the lock keeps the resolved path).
+/// The working-directory test below, run in a process of its own: it changes the process's
+/// working directory, which tests running beside it in the same process would see.
 #[test]
 fn a_file_opened_by_a_relative_path_stays_locked_after_the_working_directory_moves() {
+    let name = "tests_view_only::relative_path_lock_in_its_own_process";
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([name, "--exact", "--ignored", "--test-threads", "1"])
+        .env("DECKCRAFT_CWD_TEST", "1")
+        .output()
+        .unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{said}");
+    assert!(said.contains("1 passed"), "the child process ran no test: {said}");
+}
+
+/// A presentation opened by a relative path, locked, then copied with Save As: a later change of
+/// the working directory must not free its original file (the lock keeps the resolved path).
+/// Run only by the test above, in its own process.
+#[test]
+#[ignore = "changes the process's working directory; run in its own process by a_file_opened_by_a_relative_path_stays_locked_after_the_working_directory_moves"]
+fn relative_path_lock_in_its_own_process() {
+    assert!(std::env::var_os("DECKCRAFT_CWD_TEST").is_some(), "run only in its own process");
     let dir = std::env::temp_dir().join(format!("deckcraft-view-only-rel-{}", std::process::id()));
     let elsewhere = dir.join("elsewhere");
     std::fs::create_dir_all(&elsewhere).unwrap();

@@ -980,8 +980,7 @@ impl SlideApp {
         let locked: Vec<String> = own.into_iter().chain(self.session.view_only_files().iter().filter_map(|p| name_of(p))).collect();
         // Without regard to case: a host's file store may ignore it (`Lecture 3.PPTX` is the file
         // a Save As as PowerPoint names `Lecture 3.pptx`).
-        let fold = |name: &str| name.to_lowercase();
-        files.iter().map(|(name, _)| name).find(|name| locked.iter().any(|l| fold(l) == fold(name))).cloned()
+        files.iter().map(|(name, _)| name).find(|name| locked.iter().any(|l| same_file_name(l, name))).cloned()
     }
 
     /// Under the view-only lock, whether the file a picker chose is the presentation's own or
@@ -1082,6 +1081,14 @@ impl SlideApp {
         }
         Ok(())
     }
+}
+
+/// Whether two file names name the same file to a host's store that ignores case: compared after
+/// Unicode normalisation (compatibility decomposition, so a composed `é` and `e` with a combining
+/// accent are one name) and case folding, accents kept (`craft::i18n::Folder`, no locale).
+pub(crate) fn same_file_name(a: &str, b: &str) -> bool {
+    let fold = craft::i18n::Folder::new("").keep_accents();
+    fold.key(a) == fold.key(b)
 }
 
 fn image_file_name(stem: &str, ext: &str, index: usize, single: bool) -> String {
