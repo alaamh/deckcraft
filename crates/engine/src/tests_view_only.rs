@@ -356,6 +356,32 @@ fn save_and_a_save_as_over_the_presentation_are_refused_a_copy_is_not() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A presentation opened by a relative path, locked, then copied with Save As: a later change of
+/// the working directory must not free its original file (the lock keeps the resolved path).
+#[test]
+fn a_file_opened_by_a_relative_path_stays_locked_after_the_working_directory_moves() {
+    let dir = std::env::temp_dir().join(format!("deckcraft-view-only-rel-{}", std::process::id()));
+    let elsewhere = dir.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let own = dir.join("Deck.pptx");
+    let mut writer = Session::new();
+    sample::open_sample(&mut writer).unwrap();
+    writer.execute("file.saveAs", &json!({"path": own.to_string_lossy()})).unwrap();
+    let on_disk = std::fs::read(&own).unwrap();
+    let was = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&dir).unwrap();
+    let mut s = Session::new();
+    s.execute("file.open", &json!({"path": "Deck.pptx"})).unwrap();
+    s.execute("file.viewOnly", &json!({})).unwrap();
+    s.execute("file.saveAs", &json!({"path": elsewhere.join("Copy.pptx").to_string_lossy()})).unwrap();
+    std::env::set_current_dir(&elsewhere).unwrap();
+    let export = s.execute("file.export", &json!({"path": own.to_string_lossy(), "format": "pdf"}));
+    std::env::set_current_dir(was).unwrap();
+    assert!(matches!(export, Err(EngineError::Disabled(..))), "the original was written after the working directory moved: {export:?}");
+    assert_eq!(std::fs::read(&own).unwrap(), on_disk);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn reading_selecting_copying_finding_navigation_and_export_still_work() {
     let (mut s, id) = locked();

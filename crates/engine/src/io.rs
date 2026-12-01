@@ -122,6 +122,25 @@ pub fn same_file(a: &str, b: &str) -> bool {
     a == b || matches!((resolve(a), resolve(b)), (Some(x), Some(y)) if x == y)
 }
 
+/// `path` resolved as [`same_file`] resolves it, at the time of the call: canonical where the file
+/// (or its folder) exists, else made absolute against the working directory, else as given. The
+/// view-only lock keeps its files this way.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn resolved_path(path: &str) -> String {
+    use std::path::Path;
+    let p = Path::new(path);
+    let resolved = std::fs::canonicalize(p).ok().or_else(|| {
+        let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        Some(std::fs::canonicalize(dir).ok()?.join(p.file_name()?))
+    });
+    resolved.or_else(|| std::path::absolute(p).ok()).map_or_else(|| path.to_string(), |r| r.to_string_lossy().into_owned())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn resolved_path(path: &str) -> String {
+    path.to_string()
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn same_file(a: &str, b: &str) -> bool {
     a == b

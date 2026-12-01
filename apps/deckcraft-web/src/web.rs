@@ -104,8 +104,9 @@ pub fn start() {
                         log::error!("new presentation: {e}");
                     }
                     // `viewOnly` in the URL (any host mode, `?host=frame` included): the view-only
-                    // lock before any file the page sends opens; an app that can't lock doesn't start.
-                    if crate::frame::view_only_requested(&query()) {
+                    // lock before any file the page sends opens. An app that can't lock, or whose
+                    // URL has a key it cannot read (it could be the flag), doesn't start.
+                    if crate::frame::view_only_requested(&query()).map_err(std::io::Error::other)? {
                         app.run("file.viewOnly", serde_json::json!({})).map_err(std::io::Error::other)?;
                     }
                     if query_has("show") {

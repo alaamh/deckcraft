@@ -698,9 +698,12 @@ impl Session {
         if !self.view_only {
             return;
         }
-        for path in self.docs.iter().filter_map(|d| d.path.as_ref()) {
-            if !self.view_only_files.contains(path) {
-                self.view_only_files.push(path.clone());
+        // Kept resolved (absolute, canonical where the file exists), so a later change of the
+        // working directory cannot move a file opened by a relative path out of the lock.
+        let paths: Vec<String> = self.docs.iter().filter_map(|d| d.path.as_deref()).map(io::resolved_path).collect();
+        for path in paths {
+            if !self.view_only_files.contains(&path) {
+                self.view_only_files.push(path);
             }
         }
     }
