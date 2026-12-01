@@ -174,3 +174,9 @@ deployment that serves the app for one host must say who may frame it, with
 `Content-Security-Policy: frame-ancestors <host origin>` on the app's pages, or build the allowed
 origins into its own copy. When the origin in the URL is not the parent's, the app runs unhosted
 and can still be edited; it does not go blank.
+
+A parent on another origin cannot reach `window.deckcraft` to run `file.viewOnly`. To show a
+presentation read only, it adds `viewOnly` to the URL it frames
+(`?host=frame&origin=<host origin>&viewOnly`): the app turns the view-only lock on before the
+first file opens, for every file of the page's life. Any `viewOnly` locks (`viewOnly=0` too);
+nothing in the URL or in a message turns it off. It works in every host mode, unhosted included.
