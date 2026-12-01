@@ -978,7 +978,10 @@ impl SlideApp {
             return Some(own.unwrap_or(first));
         }
         let locked: Vec<String> = own.into_iter().chain(self.session.view_only_files().iter().filter_map(|p| name_of(p))).collect();
-        files.iter().map(|(name, _)| name).find(|name| locked.iter().any(|l| l == *name)).cloned()
+        // Without regard to case: a host's file store may ignore it (`Lecture 3.PPTX` is the file
+        // a Save As as PowerPoint names `Lecture 3.pptx`).
+        let fold = |name: &str| name.to_lowercase();
+        files.iter().map(|(name, _)| name).find(|name| locked.iter().any(|l| fold(l) == fold(name))).cloned()
     }
 
     /// Under the view-only lock, whether the file a picker chose is the presentation's own or

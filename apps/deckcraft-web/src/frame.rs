@@ -85,12 +85,38 @@ pub fn framed_by(expected: &str, ancestor: Option<&str>) -> bool {
     ancestor.is_none_or(|a| a == expected)
 }
 
-/// Whether the page's URL query (`location.search`) asks for the view-only lock: a `viewOnly`
-/// parameter, whatever its value. A parent on another origin cannot reach `window.deckcraft` to
-/// run `file.viewOnly`, so it names the lock in the URL it frames; the app turns it on before the
-/// first file opens. Nothing in the URL turns it off (`viewOnly=0` still locks).
-pub fn view_only_requested(query: &str) -> bool {
-    query.strip_prefix('?').unwrap_or(query).split('&').any(|pair| pair.split('=').next() == Some("viewOnly"))
+/// Whether the page's URL query (`location.search`) asks for the view-only lock: a parameter
+/// whose key, percent-decoded, is `viewOnly` in any letter case, whatever its value. A parent on
+/// another origin cannot reach `window.deckcraft` to run `file.viewOnly`, so it names the lock in
+/// the URL it frames; the app turns it on before the first file opens. Nothing in the URL turns
+/// it off (`viewOnly=0` still locks). `Err` when a key cannot be decoded (a broken escape, or
+/// bytes that are not UTF-8): it could be the flag, so the app does not start.
+pub fn view_only_requested(query: &str) -> Result<bool, String> {
+    let mut asked = false;
+    for pair in query.strip_prefix('?').unwrap_or(query).split('&') {
+        let raw = pair.split('=').next().unwrap_or_default();
+        let key = percent_decoded(raw).ok_or_else(|| format!("the URL parameter {raw:?} cannot be read"))?;
+        asked |= key.eq_ignore_ascii_case("viewOnly");
+    }
+    Ok(asked)
+}
+
+/// `text` with its `%XX` escapes decoded, or `None` for a broken escape or bytes that are not UTF-8.
+fn percent_decoded(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            let hex = std::str::from_utf8(bytes.get(i + 1..i + 3)?).ok()?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -291,13 +317,26 @@ mod tests {
 
     #[test]
     fn the_view_only_flag_locks_and_nothing_in_the_url_unlocks() {
-        for query in
-            ["?host=frame&origin=https%3A%2F%2Fask.example.org&viewOnly", "?viewOnly=1", "?viewOnly=0", "?viewOnly=false&x", "?a=1&viewOnly="]
-        {
-            assert!(view_only_requested(query), "{query}: any viewOnly asks for the lock");
+        for query in [
+            "?host=frame&origin=https%3A%2F%2Fask.example.org&viewOnly",
+            "?viewOnly=1",
+            "?viewOnly=0",
+            "?viewOnly=false&x",
+            "?a=1&viewOnly=",
+            // Spelled with escapes or in another case, the key still locks.
+            "?view%4Fnly",
+            "?%76%69%65%77%4F%6E%6C%79=0",
+            "?viewonly",
+            "?VIEWONLY=1",
+        ] {
+            assert_eq!(view_only_requested(query), Ok(true), "{query}: any viewOnly asks for the lock");
         }
-        for query in ["", "?", "?host=frame&origin=https%3A%2F%2Fa.example", "?viewonly", "?author=viewOnly", "?xviewOnly=1", "#viewOnly"] {
-            assert!(!view_only_requested(query), "{query}");
+        for query in ["", "?", "?host=frame&origin=https%3A%2F%2Fa.example", "?author=viewOnly", "?xviewOnly=1", "#viewOnly", "?a=%ZZ"] {
+            assert_eq!(view_only_requested(query), Ok(false), "{query}");
+        }
+        // A key that cannot be read could be the flag: the app does not start.
+        for query in ["?view%4Fnly%", "?view%ZZnly", "?%FF%FEviewOnly", "?viewOnly%"] {
+            assert!(view_only_requested(query).is_err(), "{query}");
         }
     }
 

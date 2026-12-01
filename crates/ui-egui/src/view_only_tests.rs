@@ -190,6 +190,23 @@ fn save_and_a_save_as_or_export_under_its_own_name_never_reach_the_page() {
     assert!(!handed.iter().any(|(name, _)| name == "Lecture 3.pptx"), "the page was handed the original's name: {handed:?}");
 }
 
+/// The page sent its name in capitals: a Save As as PowerPoint names the copy with a lower-case
+/// extension, which a host that stores names without regard to case would put in its place.
+#[test]
+fn a_save_as_under_the_pages_name_in_another_case_never_reaches_the_page() {
+    for opened in ["Lecture 3.PPTX", "LECTURE 3.pptx"] {
+        let (mut h, files) = hosted(opened);
+        let app = h.state_mut();
+        app.run("file.viewOnly", json!({})).unwrap();
+        app.save_as_dialog("pptx");
+        app.save_as_dialog("deckcraft");
+        app.save_as_dialog("pptx");
+        assert!(!app.export_as("pptx", json!({})));
+        let handed = handed(&files);
+        assert!(!handed.iter().any(|(name, _)| name.eq_ignore_ascii_case(opened)), "{opened}: the page was handed {handed:?}");
+    }
+}
+
 /// The same saves unlocked reach the page, so their absence above is the lock's.
 #[test]
 fn unlocked_save_and_save_as_reach_the_page() {

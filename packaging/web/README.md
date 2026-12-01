@@ -178,5 +178,5 @@ and can still be edited; it does not go blank.
 A parent on another origin cannot reach `window.deckcraft` to run `file.viewOnly`. To show a
 presentation read only, it adds `viewOnly` to the URL it frames
 (`?host=frame&origin=<host origin>&viewOnly`): the app turns the view-only lock on before the
-first file opens, for every file of the page's life. Any `viewOnly` locks (`viewOnly=0` too);
+first file opens, for every file of the page's life. Any `viewOnly` locks, its key percent-decoded and in any letter case (`viewOnly=0` too); a URL whose key cannot be decoded does not start;
 nothing in the URL or in a message turns it off. It works in every host mode, unhosted included.
