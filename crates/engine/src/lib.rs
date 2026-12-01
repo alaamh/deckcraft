@@ -541,6 +541,10 @@ pub struct Session {
     /// The view-only lock (`file.viewOnly`, [`view_only`]): on for the rest of the session once
     /// the host turns it on.
     view_only: bool,
+    /// Under the view-only lock, every file a presentation of this session was opened from or
+    /// had when the lock came on ([`Session::view_only_files`]). A Save As copy moves a
+    /// presentation's own path; these stay locked for the rest of the session.
+    view_only_files: Vec<String>,
 }
 
 impl Default for Session {
@@ -578,6 +582,7 @@ impl Session {
             active_generation: 0,
             text_edit_session: None,
             view_only: false,
+            view_only_files: Vec::new(),
         }
     }
     /// Hand over a presentation read on another thread ([`cmd::file::read_presentation_file`]);
@@ -631,6 +636,8 @@ impl Session {
     pub fn add_document(&mut self, d: DocState) -> usize {
         let was = self.active().map(|d| d.uid);
         self.docs.push(d);
+        // A presentation opened under the lock: its file is locked from the start.
+        self.note_view_only_files();
         self.active = Some(self.docs.len() - 1);
         self.forget_vertex_kind_unless(was);
         self.docs.len() - 1
@@ -672,6 +679,26 @@ impl Session {
     /// Turn the view-only lock on for the rest of the session ([`view_only`]). Nothing turns it off.
     pub(crate) fn lock_view_only(&mut self) {
         self.view_only = true;
+        self.note_view_only_files();
+    }
+
+    /// The files the view-only lock keeps from being written, by any route and under any name
+    /// the presentation later takes: each presentation's file when the lock came on, and the file
+    /// of each one opened after. Empty while the lock is off.
+    pub fn view_only_files(&self) -> &[String] {
+        &self.view_only_files
+    }
+
+    /// Under the lock, add each open presentation's own file to [`Session::view_only_files`].
+    fn note_view_only_files(&mut self) {
+        if !self.view_only {
+            return;
+        }
+        for path in self.docs.iter().filter_map(|d| d.path.as_ref()) {
+            if !self.view_only_files.contains(path) {
+                self.view_only_files.push(path.clone());
+            }
+        }
     }
 
     /// Why command `id` can't run now, for greying it out: the view-only lock, then the command's

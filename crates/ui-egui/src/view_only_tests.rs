@@ -182,6 +182,12 @@ fn save_and_a_save_as_or_export_under_its_own_name_never_reach_the_page() {
     assert!(app.export_as("pdf", json!({})));
     assert_eq!(handed(&files), [("Lecture 3.deckcraft".to_string(), true), ("Lecture 3.pdf".to_string(), false)]);
     assert!(app.run("slide.new", json!({})).is_err(), "still view only after the copy");
+    // The copy is the presentation's file now, but the name the page sent stays locked: a Save
+    // As or an export under it never reaches the page.
+    app.save_as_dialog("pptx");
+    assert!(!app.export_as("pptx", json!({})));
+    let handed = handed(&files);
+    assert!(!handed.iter().any(|(name, _)| name == "Lecture 3.pptx"), "the page was handed the original's name: {handed:?}");
 }
 
 /// The same saves unlocked reach the page, so their absence above is the lock's.
