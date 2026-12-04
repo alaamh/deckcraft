@@ -26,10 +26,13 @@
 //! A page that cannot be compiled faithfully is refused with the page's number and the reason
 //! ([`Error::Page`]), so the author can fix that page: no `viewBox`, a canvas different from
 //! the first page's, a transform on the root, `<script>`, `<foreignObject>`, a picture linked
-//! from outside the page, or no drawing at all.
+//! from outside the page, more elements or shapes than a page may have, an id with a prefix the
+//! compiler keeps for itself, or no drawing at all.
 //!
 //! Input is untrusted: the SVG text passes craft-svg's checks (size, nesting, entities,
-//! attributes) before any parser sees it, and the page count and page size are bounded.
+//! attributes) before any parser sees it; the page count, the page size and a page's elements
+//! and shapes are bounded, and each `url(#id)` reference is one lookup in an index of the page's
+//! ids built once, so a page's cost grows with its size and not with its square.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
@@ -45,6 +48,14 @@ use deckcraft_model::{LayoutType, Presentation, TextBody, defaults};
 pub const MAX_PAGES: usize = 300;
 /// Bytes one page may have.
 pub const MAX_PAGE_BYTES: usize = 4 << 20;
+/// Bytes of SVG and speaker notes one deck may have in all.
+pub const MAX_DECK_BYTES: usize = 128 << 20;
+/// Elements one page may have; a page with more is refused before any drawing is read.
+pub const MAX_ELEMENTS: usize = 20_000;
+/// Elements the pages of one deck may have in all.
+pub const MAX_DECK_ELEMENTS: usize = 150_000;
+/// Shapes one page may make; a page that would make more is refused.
+pub const MAX_SHAPES: usize = 5_000;
 /// Bytes one page's speaker notes may have.
 pub const MAX_NOTES_BYTES: usize = 64 << 10;
 /// Points per SVG pixel (96 pixels to the inch, 72 points to the inch).
@@ -76,6 +87,12 @@ pub enum PageError {
     ExternalImage(String),
     #[error("the page is larger than {0} bytes")]
     TooLarge(usize),
+    #[error("the page has more than {0} elements")]
+    TooManyElements(usize),
+    #[error("the page draws more than {0} shapes")]
+    TooManyShapes(usize),
+    #[error("the page uses the id {0}, whose prefix the compiler keeps for itself")]
+    ReservedId(String),
     #[error("the page draws nothing")]
     Empty,
 }
@@ -87,6 +104,11 @@ pub enum Error {
     NoPages,
     #[error("a presentation may have at most {MAX_PAGES} pages")]
     TooManyPages,
+    #[error("the pages and their notes are larger than {MAX_DECK_BYTES} bytes in all")]
+    TooLarge,
+    /// `page` counts from 1: the page that took the deck past the bound.
+    #[error("page {page}: the pages have more than {MAX_DECK_ELEMENTS} elements in all")]
+    TooManyElements { page: usize },
     /// `page` counts from 1.
     #[error("page {page}: {reason}")]
     Page { page: usize, reason: PageError },
@@ -102,6 +124,11 @@ pub fn compile(pages: &[Page<'_>]) -> Result<Presentation, Error> {
     if pages.len() > MAX_PAGES {
         return Err(Error::TooManyPages);
     }
+    let bytes = pages.iter().map(|p| p.svg.len().saturating_add(p.notes.map_or(0, str::len))).fold(0usize, usize::saturating_add);
+    if bytes > MAX_DECK_BYTES {
+        return Err(Error::TooLarge);
+    }
+    let mut elements = 0usize;
     let at = |page: usize| move |reason: PageError| Error::Page { page: page + 1, reason };
     let first = pages.first().ok_or(Error::NoPages)?;
     let canvas = contract::canvas(first.svg).map_err(at(0))?;
@@ -110,6 +137,10 @@ pub fn compile(pages: &[Page<'_>]) -> Result<Presentation, Error> {
     let layout = defaults::layout_of_kind(&p, LayoutType::Blank).ok_or(Error::NoIds)?;
     for (i, page) in pages.iter().enumerate() {
         let checked = contract::check(page.svg, &canvas).map_err(at(i))?;
+        elements += checked.elements;
+        if elements > MAX_DECK_ELEMENTS {
+            return Err(Error::TooManyElements { page: i + 1 });
+        }
         let mut slide = defaults::new_slide(&mut p, layout).ok_or(Error::NoIds)?;
         let drawn = draw::page(&mut p, &checked, PT_PER_PX).map_err(at(i))?;
         slide.shapes = drawn.shapes;

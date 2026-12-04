@@ -366,3 +366,66 @@ fn lines_spaced_differently_start_a_paragraph_with_the_extra_space_before_it() {
     let spacing: Vec<_> = paras.iter().map(|p| (p.props.line_spacing, p.props.space_before)).collect();
     assert_eq!(spacing, [(Some(Spacing::Pts(15.0)), None), (Some(Spacing::Pts(15.0)), Some(Spacing::Pts(3.75)))]);
 }
+
+/// A 4 MiB page whose every span is painted with `url(#g)` and whose lines end with `url(#m)`,
+/// as many as the element bound allows, then empty comments up to the size bound, and the
+/// gradient and the marker defined last (review RV1206A-R-15: each lookup walked the page).
+fn url_page() -> String {
+    let mut body = String::with_capacity(deckcraft_svgdeck::MAX_PAGE_BYTES);
+    for t in 0..3 {
+        body.push_str(&format!(r#"<text x="10" y="{}" font-size="4">"#, 100 + t * 100));
+        body.push_str(&r#"<tspan fill="url(#g)">a</tspan>"#.repeat(6_000));
+        body.push_str("</text>");
+    }
+    for i in 0..1000 {
+        body.push_str(&format!(r#"<line x1="0" y1="{i}" x2="900" y2="{i}" stroke="black" marker-end="url(#m)"/>"#));
+    }
+    let defs = r##"<defs><linearGradient id="g"><stop offset="0" stop-color="#FF0000"/></linearGradient><marker id="m" markerWidth="4"><path d="M0 0L4 2L0 4Z"/></marker></defs>"##;
+    let room = deckcraft_svgdeck::MAX_PAGE_BYTES - page("").len() - body.len() - defs.len();
+    body.push_str(&"<!---->".repeat(room / 7));
+    body.push_str(defs);
+    page(&body)
+}
+
+#[test]
+fn a_page_of_url_paints_at_every_bound_compiles_in_linear_time() {
+    let svg = url_page();
+    assert!(svg.len() > deckcraft_svgdeck::MAX_PAGE_BYTES - 64 && svg.len() <= deckcraft_svgdeck::MAX_PAGE_BYTES);
+    let started = std::time::Instant::now();
+    let p = compile(&[Page { svg: &svg, notes: None }]);
+    let took = started.elapsed();
+    let Ok(p) = p else { panic!("compile: {:?}", p.err()) };
+    assert_eq!(texts(&p).len(), 3);
+    assert_eq!(shapes(&p).len(), 1003);
+    // One id lookup each: half a second in a test build. A walk of the page each took sixteen.
+    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+}
+
+#[test]
+fn pages_beyond_the_element_and_shape_bounds_are_refused() {
+    let many = page(&"<g/>".repeat(deckcraft_svgdeck::MAX_ELEMENTS));
+    assert!(many.len() < deckcraft_svgdeck::MAX_PAGE_BYTES);
+    assert_eq!(refused(&[&many]), Error::Page { page: 1, reason: PageError::TooManyElements(deckcraft_svgdeck::MAX_ELEMENTS) });
+    let texts = page(&r#"<text x="1" y="1">t</text>"#.repeat(deckcraft_svgdeck::MAX_SHAPES + 1));
+    assert_eq!(refused(&[&texts]), Error::Page { page: 1, reason: PageError::TooManyShapes(deckcraft_svgdeck::MAX_SHAPES) });
+    let rects = page(&r#"<rect width="1" height="1"/>"#.repeat(deckcraft_svgdeck::MAX_SHAPES + 1));
+    assert_eq!(refused(&[&rects]), Error::Page { page: 1, reason: PageError::TooManyShapes(deckcraft_svgdeck::MAX_SHAPES) });
+    // The deck as a whole: pages each within the element bound, more than the deck's in all.
+    let full = page(&format!(r#"{}<rect width="1" height="1"/>"#, "<g/>".repeat(deckcraft_svgdeck::MAX_ELEMENTS - 2)));
+    let per_page = deckcraft_svgdeck::MAX_ELEMENTS;
+    let over = deckcraft_svgdeck::MAX_DECK_ELEMENTS / per_page + 1;
+    assert_eq!(refused(&vec![full.as_str(); over]), Error::TooManyElements { page: over });
+    // And its bytes, refused before any page is read.
+    let mut big = page(r#"<rect width="1" height="1"/>"#);
+    big.push_str(&" ".repeat(deckcraft_svgdeck::MAX_PAGE_BYTES - big.len()));
+    let pages = vec![Page { svg: &big, notes: None }; deckcraft_svgdeck::MAX_DECK_BYTES / deckcraft_svgdeck::MAX_PAGE_BYTES + 1];
+    assert_eq!(compile(&pages).err(), Some(Error::TooLarge));
+}
+
+#[test]
+fn a_page_using_an_id_reserved_for_the_compiler_is_refused() {
+    for id in ["__deckcraft_text_0", "__deckcraft_arrow_0"] {
+        let svg = page(&format!(r##"<text x="1" y="10">Hi</text><path id="{id}" d="M0 0L9 0L9 9Z" fill="#000000"/>"##));
+        assert_eq!(refused(&[&svg]), Error::Page { page: 1, reason: PageError::ReservedId(id.into()) });
+    }
+}

@@ -8,10 +8,7 @@ use kurbo::{Affine, Rect};
 use crate::contract::{Checked, TEXT_MARK};
 use crate::paint::{self, affine as to_affine};
 use crate::shapes::{self, Prim};
-use crate::{MAX_PAGE_BYTES, PageError, text};
-
-/// Shapes one page may make.
-const MAX_SHAPES: usize = 20_000;
+use crate::{MAX_PAGE_BYTES, MAX_SHAPES, PageError, text};
 
 pub(crate) struct Drawn {
     pub shapes: Vec<Shape>,
@@ -40,6 +37,9 @@ pub(crate) fn page(p: &mut Presentation, checked: &Checked, pt: f64) -> Result<D
     let k = if size.width() > 0.0 { slide_w / f64::from(size.width()) } else { pt };
     let mut walk = Walk { p, checked, page: Affine::scale(k), count: 0 };
     let mut shapes = walk.group(tree.root(), 1.0);
+    if walk.count > MAX_SHAPES {
+        return Err(PageError::TooManyShapes(MAX_SHAPES));
+    }
     let background = take_background(&mut shapes, walk.p.slide_size);
     if shapes.is_empty() && background.is_none() {
         return Err(PageError::Empty);
@@ -55,7 +55,8 @@ impl Walk<'_> {
         // it, as a group of their own.
         let mut skip_markers = false;
         for node in g.children() {
-            if self.count >= MAX_SHAPES {
+            // Past the bound the page is refused: stop drawing it.
+            if self.count > MAX_SHAPES {
                 break;
             }
             let after_arrow = std::mem::take(&mut skip_markers);

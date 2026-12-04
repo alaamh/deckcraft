@@ -4,7 +4,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use deckcraft_svgdeck::{MAX_NOTES_BYTES, MAX_PAGE_BYTES, MAX_PAGES, Page};
+use deckcraft_svgdeck::{MAX_DECK_BYTES, MAX_NOTES_BYTES, MAX_PAGE_BYTES, MAX_PAGES, Page};
 use serde_json::Value;
 
 /// Bytes the JSON on standard input may have.
@@ -49,9 +49,11 @@ fn run(args: &[String]) -> Result<String, Failure> {
     let owned = if input == "-" { from_stdin()? } else { from_dir(Path::new(input))? };
     let pages: Vec<Page<'_>> = owned.iter().map(|(svg, notes)| Page { svg, notes: notes.as_deref() }).collect();
     let deck = deckcraft_svgdeck::compile(&pages).map_err(|e| match e {
-        deckcraft_svgdeck::Error::Page { .. } | deckcraft_svgdeck::Error::NoPages | deckcraft_svgdeck::Error::TooManyPages => {
-            Failure::Page(e.to_string())
-        }
+        deckcraft_svgdeck::Error::Page { .. }
+        | deckcraft_svgdeck::Error::NoPages
+        | deckcraft_svgdeck::Error::TooManyPages
+        | deckcraft_svgdeck::Error::TooLarge
+        | deckcraft_svgdeck::Error::TooManyElements { .. } => Failure::Page(e.to_string()),
         deckcraft_svgdeck::Error::NoIds => Failure::Failed(e.to_string()),
     })?;
     let bytes = deckcraft_pptx::export(&deck).map_err(|e| Failure::Failed(e.to_string()))?;
@@ -59,12 +61,38 @@ fn run(args: &[String]) -> Result<String, Failure> {
     Ok(out.clone())
 }
 
+/// The text of a regular file of at most `max` bytes. A link, a folder or a device is refused,
+/// and the file is opened once and read through a bound, so it cannot be swapped for another
+/// or grow between the check and the read.
 fn read_bounded(path: &Path, max: usize) -> Result<String, Failure> {
-    let len = std::fs::metadata(path).map_err(|e| Failure::Failed(format!("{}: {e}", path.display())))?.len();
-    if len > max as u64 {
+    let failed = |e: std::io::Error| Failure::Failed(format!("{}: {e}", path.display()));
+    let not_a_file = || Failure::Page(format!("{}: not a regular file (a link, a folder or a device)", path.display()));
+    let named = std::fs::symlink_metadata(path).map_err(failed)?;
+    if !named.file_type().is_file() {
+        return Err(not_a_file());
+    }
+    let file = std::fs::File::open(path).map_err(failed)?;
+    let opened = file.metadata().map_err(failed)?;
+    if !opened.is_file() || !same_file(&named, &opened) {
+        return Err(not_a_file());
+    }
+    let mut text = String::new();
+    file.take(max as u64 + 1).read_to_string(&mut text).map_err(failed)?;
+    if text.len() > max {
         return Err(Failure::Page(format!("{}: larger than {max} bytes", path.display())));
     }
-    std::fs::read_to_string(path).map_err(|e| Failure::Failed(format!("{}: {e}", path.display())))
+    Ok(text)
+}
+
+#[cfg(unix)]
+fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+#[cfg(not(unix))]
+fn same_file(_: &std::fs::Metadata, _: &std::fs::Metadata) -> bool {
+    true
 }
 
 fn from_dir(dir: &Path) -> Result<Vec<(String, Option<String>)>, Failure> {
@@ -75,13 +103,19 @@ fn from_dir(dir: &Path) -> Result<Vec<(String, Option<String>)>, Failure> {
         return Err(Failure::Page(deckcraft_svgdeck::Error::TooManyPages.to_string()));
     }
     svgs.sort();
-    svgs.iter()
-        .map(|svg| {
-            let notes = ["md", "txt"].iter().map(|x| svg.with_extension(x)).find(|p| p.is_file());
-            let notes = notes.map(|n| read_bounded(&n, MAX_NOTES_BYTES)).transpose()?;
-            Ok((read_bounded(svg, MAX_PAGE_BYTES)?, notes))
-        })
-        .collect()
+    let mut total = 0usize;
+    let mut out = Vec::with_capacity(svgs.len());
+    for svg in &svgs {
+        let notes = ["md", "txt"].iter().map(|x| svg.with_extension(x)).find(|p| std::fs::symlink_metadata(p).is_ok());
+        let notes = notes.map(|n| read_bounded(&n, MAX_NOTES_BYTES)).transpose()?;
+        let page = read_bounded(svg, MAX_PAGE_BYTES)?;
+        total = total.saturating_add(page.len()).saturating_add(notes.as_ref().map_or(0, String::len));
+        if total > MAX_DECK_BYTES {
+            return Err(Failure::Page(deckcraft_svgdeck::Error::TooLarge.to_string()));
+        }
+        out.push((page, notes));
+    }
+    Ok(out)
 }
 
 fn from_stdin() -> Result<Vec<(String, Option<String>)>, Failure> {

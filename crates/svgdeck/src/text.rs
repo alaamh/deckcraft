@@ -9,6 +9,8 @@ use deckcraft_model::text::{Align, Anchor as BoxAnchor, AutoFit, BodyProps, Para
 use deckcraft_model::{ColorRef, ColorTransform, Fill, Geom, Line, Presentation, Rgba, Shape, ShapeKind, TextBody, Xfrm};
 use kurbo::Affine;
 
+use crate::contract::Refs;
+
 /// Where the first baseline sits below the top of a box with no insets, as a share of the font
 /// size: the ascent of the common sans-serif faces.
 const ASCENT: f64 = 0.85;
@@ -149,7 +151,7 @@ fn opacity(v: Option<&str>) -> f64 {
 }
 
 /// The colour of a paint: a colour, `currentColor`, or a gradient's first stop.
-fn paint(node: Node<'_, '_>, doc: &roxmltree::Document<'_>) -> Option<(Rgba, f64)> {
+fn paint(node: Node<'_, '_>, refs: &Refs<'_, '_>) -> Option<(Rgba, f64)> {
     let v = inherited(node, "fill").unwrap_or("black");
     let alpha = opacity(inherited(node, "fill-opacity"));
     let v = if v.eq_ignore_ascii_case("currentcolor") { inherited(node, "color").unwrap_or("black") } else { v };
@@ -157,7 +159,7 @@ fn paint(node: Node<'_, '_>, doc: &roxmltree::Document<'_>) -> Option<(Rgba, f64
         return None;
     }
     if let Some(id) = v.strip_prefix("url(").and_then(|r| r.split(')').next()).map(|r| r.trim().trim_matches(['"', '\'']).trim_start_matches('#')) {
-        let stop = doc.descendants().find(|n| n.attribute("id") == Some(id))?.children().find(|c| c.tag_name().name() == "stop")?;
+        let stop = refs.stop(id)?;
         let c = craft_svg::color::parse_color_alpha(own(stop, "stop-color").unwrap_or("black")).ok()?;
         return Some((Rgba::rgb(c.0.r, c.0.g, c.0.b), alpha * f64::from(c.1) * opacity(own(stop, "stop-opacity"))));
     }
@@ -165,7 +167,7 @@ fn paint(node: Node<'_, '_>, doc: &roxmltree::Document<'_>) -> Option<(Rgba, f64
     Some((Rgba::rgb(c.r, c.g, c.b), alpha * f64::from(a)))
 }
 
-fn span(node: Node<'_, '_>, doc: &roxmltree::Document<'_>, text: String) -> Span {
+fn span(node: Node<'_, '_>, refs: &Refs<'_, '_>, text: String) -> Span {
     let deco = inherited(node, "text-decoration").unwrap_or_default();
     Span {
         text,
@@ -173,7 +175,7 @@ fn span(node: Node<'_, '_>, doc: &roxmltree::Document<'_>, text: String) -> Span
         size: font_size(node),
         bold: bold(node),
         italic: matches!(inherited(node, "font-style"), Some("italic" | "oblique")),
-        fill: paint(node, doc),
+        fill: paint(node, refs),
         underline: deco.contains("underline"),
         strike: deco.contains("line-through"),
         letter_spacing: inherited(node, "letter-spacing").and_then(number).unwrap_or(0.0),
@@ -204,8 +206,8 @@ fn collapse(s: &str) -> String {
     out
 }
 
-struct Reader<'d, 'i> {
-    doc: &'d roxmltree::Document<'i>,
+struct Reader<'r, 'a, 'i> {
+    refs: &'r Refs<'a, 'i>,
     lines: Vec<TextLine>,
     last_y: Option<f64>,
     /// The baseline of the first text, once there is some.
@@ -213,7 +215,7 @@ struct Reader<'d, 'i> {
     chars: usize,
 }
 
-impl<'i> Reader<'_, 'i> {
+impl<'i> Reader<'_, '_, 'i> {
     /// Does this `<tspan>` start a new line, and how far below the last one?
     fn new_line(&mut self, node: Node<'_, 'i>) -> Option<TextLine> {
         let dy = node.attribute("dy").and_then(first_number).unwrap_or(0.0);
@@ -262,7 +264,7 @@ impl<'i> Reader<'_, 'i> {
         if self.first_y.is_none() {
             self.first_y = self.last_y;
         }
-        let s = span(node, self.doc, text);
+        let s = span(node, self.refs, text);
         if let Some(line) = self.lines.last_mut() {
             line.spans.push(s);
         }
@@ -296,7 +298,7 @@ fn tidy(lines: &mut Vec<TextLine>) {
 }
 
 /// Read one `<text>`; `None` when it shows nothing.
-pub(crate) fn read(node: Node<'_, '_>, doc: &roxmltree::Document<'_>) -> Option<TextItem> {
+pub(crate) fn read(node: Node<'_, '_>, refs: &Refs<'_, '_>) -> Option<TextItem> {
     if own(node, "display") == Some("none") {
         return None;
     }
@@ -310,7 +312,7 @@ pub(crate) fn read(node: Node<'_, '_>, doc: &roxmltree::Document<'_>) -> Option<
         Some("end") => Anchor::End,
         _ => Anchor::Start,
     };
-    let mut r = Reader { doc, lines: vec![TextLine::default()], last_y: Some(y), first_y: None, chars: 0 };
+    let mut r = Reader { refs, lines: vec![TextLine::default()], last_y: Some(y), first_y: None, chars: 0 };
     r.walk(node);
     let y = r.first_y.unwrap_or(y);
     let mut lines = r.lines;
