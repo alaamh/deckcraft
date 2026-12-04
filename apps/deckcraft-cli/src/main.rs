@@ -14,6 +14,7 @@ mod automation_args;
 mod platform_dir;
 
 mod help;
+mod pages;
 
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -96,6 +97,7 @@ fn main() -> ExitCode {
         Some("render-transition") => report(render_transition(rest)),
         Some("convert") => report_checked(convert_checked(rest)),
         Some("run") => report(run(rest)),
+        Some("pages") => pages::main(rest),
         Some("commands") => {
             let f = rest.first().map(|x| x.to_lowercase());
             for c in deckcraft_engine::command_specs()

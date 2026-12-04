@@ -15,6 +15,8 @@ repository = "https://github.com/storytold/deckcraft"
 craft-opc = { git = "https://github.com/storytold/craft-libs", rev = "82ae5969349f2f70175011e01983eea32e4ae905", version = "0.1.0" }
 # Compound File Binary directory reads (password-protected deck detection).
 craft-cfb = { git = "https://github.com/storytold/craft-libs", rev = "82ae5969349f2f70175011e01983eea32e4ae905", version = "0.1.0" }
+# SVG text checks and the one usvg version the Craft apps share (the drawn-pages compiler).
+craft-svg = { git = "https://github.com/storytold/craft-libs", rev = "82ae5969349f2f70175011e01983eea32e4ae905", version = "0.1.0", default-features = false, features = ["tree"] }
 # Bounded XML reader and writer primitives.
 craft-xml = { git = "https://github.com/storytold/craft-libs", rev = "82ae5969349f2f70175011e01983eea32e4ae905", version = "0.1.0" }
 # DrawingML colours, themes, charts, tables and text (craft-libs#778, #792).
@@ -37,6 +39,7 @@ deckcraft-render = { path = "crates/render" }
 deckcraft-pdf = { path = "crates/pdf" }
 deckcraft-pptx = { path = "crates/pptx" }
 deckcraft-ppt = { path = "crates/ppt" }
+deckcraft-svgdeck = { path = "crates/svgdeck" }
 deckcraft-format = { path = "crates/format" }
 deckcraft-anim = { path = "crates/anim" }
 deckcraft-engine = { path = "crates/engine" }
@@ -46,6 +49,7 @@ deckcraft-media = { path = "crates/media" }
 
 # foundation
 kurbo = { version = "0.13", features = ["serde"] }
+roxmltree = "0.21"
 thiserror = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
