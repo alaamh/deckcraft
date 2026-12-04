@@ -317,3 +317,52 @@ fn spans_keep_one_space_between_words_and_a_line_placed_elsewhere_is_a_box_of_it
     let centres: Vec<f64> = boxes.iter().skip(1).filter_map(|b| b.xfrm).map(|x| x.x + x.w / 2.0).collect();
     assert!((centres[0] - 150.0).abs() < 1.0 && (centres[1] - 390.0).abs() < 1.0, "{centres:?}");
 }
+
+#[test]
+fn a_pill_is_a_rounded_rectangle_even_when_its_radius_overshoots_half_its_height() {
+    let p = one(r##"<rect x="-68" y="142" width="136" height="35" rx="18" fill="#D1FAE5" transform="translate(640 380)"/>"##);
+    let g = shapes(&p).first().map(|s| s.geom.clone());
+    assert!(matches!(g, Some(Geom::Preset { ref name, ref adj }) if name == "roundRect" && adj.first().is_some_and(|a| *a > 45_000.0)), "{g:?}");
+}
+
+#[test]
+fn a_few_long_dashes_around_a_ring_are_drawn_where_the_page_starts_them() {
+    // A donut quarter: one dash a quarter of the circumference, from twelve o'clock clockwise.
+    let c = 2.0 * std::f64::consts::PI * 100.0;
+    let p = one(&format!(
+        r##"<circle cx="500" cy="300" r="100" fill="none" stroke="#2563EB" stroke-width="40" stroke-dasharray="{} {c}" transform="rotate(-90 500 300)"/>"##,
+        c / 4.0
+    ));
+    let sh = shapes(&p).first().cloned().unwrap_or_default();
+    assert!(matches!(sh.geom, Geom::Custom { .. }) && matches!(sh.fill, Some(Fill::Solid { .. })), "{sh:?}");
+    // The quarter from twelve to three o'clock: right of and above the centre (in points).
+    let x = sh.xfrm.unwrap_or_default();
+    assert!(x.x >= 375.0 - 1.0 && x.y + x.h <= 225.0 + 16.0, "{x:?}");
+    // A fine dash pattern around a card stays a dashed outline on the preset.
+    let p =
+        one(r##"<rect x="80" y="160" width="340" height="420" rx="16" fill="#FFFFFF" stroke="#D0D7E2" stroke-width="2" stroke-dasharray="8 4"/>"##);
+    assert_eq!(shapes(&p).first().and_then(|s| s.geom.preset_name()), Some("roundRect"));
+}
+
+#[test]
+fn a_bullet_character_becomes_a_bullet_and_a_span_gap_a_fixed_space() {
+    let p = one(r##"<text x="100" y="100" font-size="12">• Peak activity</text>
+        <text x="100" y="200" font-size="14">Key:<tspan dx="8">finding</tspan></text>"##);
+    let boxes = texts(&p);
+    let para = boxes.first().and_then(|b| b.text.as_ref()).and_then(|t| t.paragraphs.first()).cloned().unwrap_or_default();
+    assert!(matches!(para.props.bullet, Some(deckcraft_model::text::Bullet::Char { ref char }) if char == "\u{2022}"));
+    assert_eq!(para.text(), "Peak activity");
+    assert_eq!(boxes.get(1).and_then(|b| b.text.as_ref()).map(TextBody::text), Some("Key:\u{a0}finding".to_string()));
+}
+
+#[test]
+fn lines_spaced_differently_start_a_paragraph_with_the_extra_space_before_it() {
+    let p = one(
+        r##"<text x="15" y="50" font-size="12">One<tspan x="15" dy="20">Two</tspan><tspan x="15" dy="25">Three</tspan><tspan x="15" dy="20">Four</tspan></text>"##,
+    );
+    let boxes = texts(&p);
+    assert_eq!(boxes.len(), 1);
+    let paras = boxes.first().and_then(|b| b.text.clone()).map(|t| t.paragraphs).unwrap_or_default();
+    let spacing: Vec<_> = paras.iter().map(|p| (p.props.line_spacing, p.props.space_before)).collect();
+    assert_eq!(spacing, [(Some(Spacing::Pts(15.0)), None), (Some(Spacing::Pts(15.0)), Some(Spacing::Pts(3.75)))]);
+}

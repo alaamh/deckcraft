@@ -242,6 +242,9 @@ impl<'i> Reader<'_, 'i> {
                 }
                 if let Some(line) = self.new_line(child) {
                     self.lines.push(line);
+                } else if child.attribute("dx").and_then(first_number).is_some_and(|dx| dx > 0.2 * font_size(child)) {
+                    // A gap the span opens before itself, as a space that does not collapse.
+                    self.push(child, "\u{a0}".to_string());
                 }
                 self.walk(child);
             }
@@ -251,7 +254,7 @@ impl<'i> Reader<'_, 'i> {
     fn push(&mut self, node: Node<'_, 'i>, text: String) {
         // One space between words, however the spans split them.
         let after_space = self.lines.last().and_then(|l| l.spans.last()).is_none_or(|s| s.text.ends_with(' '));
-        let text = if after_space { text.trim_start().to_string() } else { text };
+        let text = if after_space { text.trim_start_matches(' ').to_string() } else { text };
         if text.is_empty() || self.chars >= MAX_CHARS {
             return;
         }
@@ -270,10 +273,10 @@ impl<'i> Reader<'_, 'i> {
 fn tidy(lines: &mut Vec<TextLine>) {
     for line in lines.iter_mut() {
         if let Some(first) = line.spans.first_mut() {
-            first.text = first.text.trim_start().to_string();
+            first.text = first.text.trim_start_matches(' ').to_string();
         }
         if let Some(last) = line.spans.last_mut() {
-            last.text = last.text.trim_end().to_string();
+            last.text = last.text.trim_end_matches(' ').to_string();
         }
         line.spans.retain(|s| !s.text.is_empty());
     }
@@ -356,10 +359,7 @@ pub(crate) fn shapes(item: &TextItem, ts: Affine, alpha: f64) -> Vec<Shape> {
     for (i, line) in item.lines.iter().enumerate() {
         y += line.advance;
         x = line.x.unwrap_or(x);
-        let moved = (x - box_x).abs() > 0.5 || line.placed;
-        let gap = item.lines.get(start + 1).map(|l| l.advance);
-        let respaced = i > start + 1 && gap.is_some_and(|g| (line.advance - g).abs() > 0.5);
-        if i > start && (moved || respaced) {
+        if i > start && ((x - box_x).abs() > 0.5 || line.placed) {
             out.push(text_box(item, item.lines.get(start..i).unwrap_or_default(), (box_x, box_y), ts, alpha));
             (start, box_x, box_y) = (i, x, y);
         }
@@ -368,32 +368,83 @@ pub(crate) fn shapes(item: &TextItem, ts: Affine, alpha: f64) -> Vec<Shape> {
     out
 }
 
+/// The lines of one box as paragraphs: a line spaced differently from the lines before it
+/// starts a paragraph, the extra space before it.
+fn paragraphs(lines: &[TextLine]) -> Vec<&[TextLine]> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    for i in 2..lines.len() {
+        let gap = lines.get(start + 1).map(|l| l.advance);
+        let here = lines.get(i).map(|l| l.advance);
+        if i > start + 1
+            && let (Some(g), Some(h)) = (gap, here)
+            && (h - g).abs() > 0.5
+        {
+            out.push(lines.get(start..i).unwrap_or_default());
+            start = i;
+        }
+    }
+    out.push(lines.get(start..).unwrap_or_default());
+    out
+}
+
+fn paragraph(item: &TextItem, lines: &[TextLine], scale: f64, alpha: f64) -> deckcraft_model::text::Paragraph {
+    let mut p = deckcraft_model::text::Paragraph { props: ParaProps { align: Some(align(item.anchor)), ..Default::default() }, ..Default::default() };
+    for (i, line) in lines.iter().enumerate() {
+        if i > 0
+            && let Some(s) = line.spans.first()
+        {
+            p.runs.push(Run { text: String::new(), props: run_props(s, scale, alpha), kind: RunKind::Break });
+        }
+        for s in &line.spans {
+            p.runs.push(Run::with(s.text.clone(), run_props(s, scale, alpha)));
+        }
+    }
+    if item.rtl {
+        p.props.rtl = Some(true);
+    }
+    bullet(&mut p, lines.first().and_then(|l| l.spans.first()).map_or(16.0, |s| s.size) * scale);
+    p
+}
+
+/// A paragraph that starts with a bullet character and a space gets a real bullet, hung in
+/// the margin where the character was.
+fn bullet(p: &mut deckcraft_model::text::Paragraph, size: f64) {
+    let Some(first) = p.runs.first_mut() else { return };
+    let Some(rest) = first.text.strip_prefix('\u{2022}').filter(|r| r.starts_with([' ', '\u{a0}'])) else { return };
+    first.text = rest.trim_start_matches([' ', '\u{a0}']).to_string();
+    let hang = round2(0.85 * size);
+    p.props.bullet = Some(deckcraft_model::text::Bullet::Char { char: "\u{2022}".into() });
+    p.props.margin_left = Some(hang);
+    p.props.indent = Some(-hang);
+}
+
 fn text_box(item: &TextItem, lines: &[TextLine], (x, y): (f64, f64), ts: Affine, alpha: f64) -> Shape {
     let [a, b, c, d, _, _] = ts.as_coeffs();
     let scale = (a * d - b * c).abs().sqrt();
     let rot = b.atan2(a).to_degrees();
     let first = lines.first().and_then(|l| l.spans.first()).map_or(16.0, |s| s.size);
     let alpha = alpha * item.opacity;
-    let mut paragraph =
-        deckcraft_model::text::Paragraph { props: ParaProps { align: Some(align(item.anchor)), ..Default::default() }, ..Default::default() };
-    let mut height = 0.0;
-    for (i, line) in lines.iter().enumerate() {
-        if i > 0 {
-            if let Some(s) = line.spans.first() {
-                paragraph.runs.push(Run { text: String::new(), props: run_props(s, scale, alpha), kind: RunKind::Break });
+    let mut out = Vec::new();
+    for (k, para) in paragraphs(lines).into_iter().enumerate() {
+        let mut p = paragraph(item, para, scale, alpha);
+        // Exact spacing between this paragraph's lines; the first line's distance from the last
+        // paragraph is that spacing plus the space before.
+        let gap = para.get(1).or(para.first()).map(|l| l.advance).filter(|g| *g > 0.0);
+        if let Some(gap) = gap.filter(|_| para.len() > 1 || k > 0) {
+            p.props.line_spacing = Some(Spacing::Pts(round2(gap * scale)));
+        }
+        if k > 0
+            && let (Some(gap), Some(lead)) = (gap, para.first())
+        {
+            let before = lead.advance - gap;
+            if before.abs() > 0.01 {
+                p.props.space_before = Some(Spacing::Pts(round2(before * scale)));
             }
-            height += line.advance;
         }
-        for s in &line.spans {
-            paragraph.runs.push(Run::with(s.text.clone(), run_props(s, scale, alpha)));
-        }
+        out.push(p);
     }
-    if let Some(gap) = lines.get(1).map(|l| l.advance).filter(|g| *g > 0.0) {
-        paragraph.props.line_spacing = Some(Spacing::Pts(round2(gap * scale)));
-    }
-    if item.rtl {
-        paragraph.props.rtl = Some(true);
-    }
+    let height: f64 = lines.iter().skip(1).map(|l| l.advance).sum();
     // The box in the text's own space, then its centre on the slide: a turned box turns about
     // its centre.
     let h = height + first * LINE;
@@ -429,7 +480,7 @@ fn text_box(item: &TextItem, lines: &[TextLine], (x, y): (f64, f64), ts: Affine,
         geom: Geom::preset("rect"),
         fill: Some(Fill::None),
         line: Some(Line::none()),
-        text: Some(TextBody { body, paragraphs: vec![paragraph], ..Default::default() }),
+        text: Some(TextBody { body, paragraphs: out, ..Default::default() }),
         text_box: true,
         ..Default::default()
     }
