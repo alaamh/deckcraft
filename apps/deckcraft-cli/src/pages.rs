@@ -41,12 +41,18 @@ pub fn main(args: &[String]) -> ExitCode {
 
 fn run(args: &[String]) -> Result<String, Failure> {
     let (Some(input), Some(out), None) = (args.first(), args.get(1), args.get(2)) else {
-        return Err(Failure::Failed("pages needs (DIR | -) and OUT.pptx".into()));
+        return Err(Failure::Failed("pages needs (DIR | FILE.json | -) and OUT.pptx".into()));
     };
     if !out.to_ascii_lowercase().ends_with(".pptx") {
         return Err(Failure::Failed(format!("{out}: pages writes .pptx only")));
     }
-    let owned = if input == "-" { from_stdin()? } else { from_dir(Path::new(input))? };
+    let owned = if input == "-" {
+        from_stdin()?
+    } else if input.to_ascii_lowercase().ends_with(".json") {
+        from_json_file(Path::new(input))?
+    } else {
+        from_dir(Path::new(input))?
+    };
     let pages: Vec<Page<'_>> = owned.iter().map(|(svg, notes)| Page { svg, notes: notes.as_deref() }).collect();
     let deck = deckcraft_svgdeck::compile(&pages).map_err(|e| match e {
         deckcraft_svgdeck::Error::Page { .. }
@@ -121,8 +127,19 @@ fn from_dir(dir: &Path) -> Result<Vec<(String, Option<String>)>, Failure> {
 fn from_stdin() -> Result<Vec<(String, Option<String>)>, Failure> {
     let mut text = String::new();
     std::io::stdin().take(MAX_INPUT_BYTES).read_to_string(&mut text).map_err(|e| Failure::Failed(format!("standard input: {e}")))?;
-    let v: Value = serde_json::from_str(&text).map_err(|e| Failure::Failed(format!("standard input is not JSON: {e}")))?;
-    let list = v.get("pages").and_then(Value::as_array).ok_or_else(|| Failure::Failed("standard input has no \"pages\" list".into()))?;
+    pages_of_json(&text, "standard input")
+}
+
+/// The pages' JSON (the form `-` reads) as a regular file, for a caller that has no standard input
+/// to give: the same bounds, and a link, a folder or a device is refused.
+fn from_json_file(path: &Path) -> Result<Vec<(String, Option<String>)>, Failure> {
+    let text = read_bounded(path, MAX_INPUT_BYTES as usize)?;
+    pages_of_json(&text, &path.display().to_string())
+}
+
+fn pages_of_json(text: &str, from: &str) -> Result<Vec<(String, Option<String>)>, Failure> {
+    let v: Value = serde_json::from_str(text).map_err(|e| Failure::Failed(format!("{from} is not JSON: {e}")))?;
+    let list = v.get("pages").and_then(Value::as_array).ok_or_else(|| Failure::Failed(format!("{from} has no \"pages\" list")))?;
     if list.len() > MAX_PAGES {
         return Err(Failure::Page(deckcraft_svgdeck::Error::TooManyPages.to_string()));
     }
