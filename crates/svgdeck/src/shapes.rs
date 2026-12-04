@@ -62,7 +62,8 @@ pub(crate) fn classify(path: &BezPath) -> Option<Prim> {
     if lines <= 1 && curves == 4 && is_ellipse(&ends, bbox) {
         return Some(Prim::Ellipse(bbox));
     }
-    if curves == 4 && (4..=5).contains(&lines) {
+    // A pill's straight sides may be missing: its corners meet.
+    if curves == 4 && (2..=5).contains(&lines) {
         return round_rect(els, bbox).map(|r| Prim::RoundRect(bbox, r));
     }
     None
@@ -99,11 +100,15 @@ fn round_rect(els: &[kurbo::PathEl], bbox: Rect) -> Option<f64> {
         match *e {
             kurbo::PathEl::CurveTo(_, _, p) | kurbo::PathEl::QuadTo(_, p) => {
                 let from: Point = last?;
+                // Corners a little out of round (an `rx` past half the height is cut down on
+                // that side only) still read as one radius, the smaller.
                 let (dx, dy) = ((p.x - from.x).abs(), (p.y - from.y).abs());
-                if !near(dx, dy) || radius.is_some_and(|r| !near(r, dx)) {
+                let r = dx.min(dy);
+                let close = |a: f64, b: f64| (a - b).abs() <= EPS.max(0.05 * a.max(b));
+                if !close(dx, dy) || radius.is_some_and(|q| !close(q, r)) {
                     return None;
                 }
-                radius = Some(dx);
+                radius = Some(radius.map_or(r, |q: f64| q.min(r)));
             }
             kurbo::PathEl::LineTo(p) => {
                 let from: Point = last?;
@@ -187,6 +192,48 @@ pub(crate) fn preset(prim: &Prim, parts: &Parts) -> Geom {
             Geom::Preset { name: "roundRect".into(), adj: vec![adj] }
         }
     }
+}
+
+/// Dashes one closed outline may be cut into before it stays a dashed outline.
+const MAX_DASHES: f64 = 2000.0;
+/// Repeats of a dash pattern around a closed outline up to which the dashes are drawn as shapes.
+const FEW_DASHES: f64 = 4.0;
+
+/// The dashed stroke of a closed path as the outline of its dashes, in the path's own space;
+/// `None` for an open path, no dashes, a pattern repeated more than [`FEW_DASHES`] times, or
+/// more dashes than [`MAX_DASHES`].
+pub(crate) fn dashed_outline(path: &BezPath, stroke: &craft_svg::tree::usvg::Stroke) -> Option<BezPath> {
+    let dashes: Vec<f64> = stroke.dasharray()?.iter().map(|d| f64::from(*d)).collect();
+    let period: f64 = dashes.iter().sum();
+    let closed = path.elements().last().is_some_and(|e| matches!(e, kurbo::PathEl::ClosePath));
+    let length: f64 = path.segments().map(|s| kurbo::ParamCurveArclen::arclen(&s, 0.5)).sum();
+    // A fine pattern reads the same from any start: only a few long dashes (a donut's or a
+    // gauge's arcs) need drawing where the page put them.
+    if !closed
+        || dashes.is_empty()
+        || !period.is_finite()
+        || period <= 0.0
+        || !length.is_finite()
+        || length / period > FEW_DASHES
+        || length / period * dashes.len() as f64 > MAX_DASHES
+    {
+        return None;
+    }
+    use craft_svg::tree::usvg::{LineCap, LineJoin};
+    let mut style = kurbo::Stroke::new(f64::from(stroke.width().get())).with_dashes(f64::from(stroke.dashoffset()), dashes);
+    style.join = match stroke.linejoin() {
+        LineJoin::Round => kurbo::Join::Round,
+        LineJoin::Bevel => kurbo::Join::Bevel,
+        LineJoin::Miter | LineJoin::MiterClip => kurbo::Join::Miter,
+    };
+    let cap = match stroke.linecap() {
+        LineCap::Butt => kurbo::Cap::Butt,
+        LineCap::Round => kurbo::Cap::Round,
+        LineCap::Square => kurbo::Cap::Square,
+    };
+    (style.start_cap, style.end_cap) = (cap, cap);
+    let out = kurbo::stroke(path.elements().iter().copied(), &style, &kurbo::StrokeOpts::default(), 0.05);
+    (!out.elements().is_empty()).then_some(out)
 }
 
 /// A single straight segment as the `line` preset, its direction kept by flips.

@@ -109,13 +109,46 @@ impl Walk<'_> {
         // A path that encloses nothing (a line) has no fill to paint, whatever `fill` says.
         let local = shapes::bez(path.data());
         let fill = path.fill().filter(|_| shapes::encloses(&local));
-        if fill.is_none() && path.stroke().is_none() {
+        let stroke = path.stroke();
+        if fill.is_none() && stroke.is_none() {
             return None;
         }
+        // Dashes around a closed outline start where the page's path starts, which a preset's
+        // outline does not: the dashes are drawn as shapes of their own (donut and gauge arcs).
+        if let Some(dashes) = stroke.and_then(|s| shapes::dashed_outline(&local, s)) {
+            let mut out: Vec<Shape> = fill.and_then(|f| self.drawing(&local, ts, Some(f), None, alpha, path.id())).into_iter().collect();
+            if let (Some(s), Some((xfrm, geom))) = (stroke, shapes::freeform(&dashes, ts, true, false)) {
+                let frame = Rect::new(xfrm.x, xfrm.y, xfrm.x + xfrm.w, xfrm.y + xfrm.h);
+                let fill = paint::fill(s.paint(), alpha * f64::from(s.opacity().get()), ts, frame);
+                self.count += 1;
+                out.push(Shape {
+                    xfrm: Some(xfrm),
+                    kind: ShapeKind::Shape,
+                    geom,
+                    fill: Some(fill),
+                    line: Some(deckcraft_model::Line::none()),
+                    ..Default::default()
+                });
+            }
+            return Some(out);
+        }
+        self.drawing(&local, ts, fill, stroke, alpha, path.id()).map(|s| vec![s])
+    }
+
+    /// One drawing: a preset where the path is one, else a freeform, with its paint.
+    fn drawing(
+        &mut self,
+        local: &kurbo::BezPath,
+        ts: Affine,
+        fill: Option<&usvg::Fill>,
+        stroke: Option<&usvg::Stroke>,
+        alpha: f64,
+        id: &str,
+    ) -> Option<Shape> {
         self.count += 1;
         let parts = shapes::decompose(ts);
-        let straight = shapes::straight(&local, ts);
-        let (xfrm, geom, frame_ts, frame) = match (shapes::classify(&local), parts) {
+        let straight = shapes::straight(local, ts);
+        let (xfrm, geom, frame_ts, frame) = match (shapes::classify(local), parts) {
             _ if straight.is_some() => {
                 let (x, g) = straight?;
                 (x, g, ts, Rect::new(x.x, x.y, x.x + x.w, x.y + x.h))
@@ -125,18 +158,18 @@ impl Walk<'_> {
                 (shapes::frame(r, ts, &parts), shapes::preset(&prim, &parts), Affine::IDENTITY, r)
             }
             _ => {
-                let (x, g) = shapes::freeform(&local, ts, fill.is_some(), path.stroke().is_some())?;
+                let (x, g) = shapes::freeform(local, ts, fill.is_some(), stroke.is_some())?;
                 (x, g, ts, Rect::new(x.x, x.y, x.x + x.w, x.y + x.h))
             }
         };
         let fill = fill.map_or(Fill::None, |f| paint::fill(f.paint(), alpha * f64::from(f.opacity().get()), frame_ts, frame));
         let scale = parts.map_or_else(|| scale_of(ts), |p| (p.sx * p.sy).sqrt());
-        let mut line = paint::line(path.stroke(), alpha, scale, frame_ts, frame);
-        if let Some(ends) = self.checked.arrows.get(path.id()) {
+        let mut line = paint::line(stroke, alpha, scale, frame_ts, frame);
+        if let Some(ends) = self.checked.arrows.get(id) {
             line.head = ends.head.clone();
             line.tail = ends.tail.clone();
         }
-        Some(vec![Shape { xfrm: Some(xfrm), kind: ShapeKind::Shape, geom, fill: Some(fill), line: Some(line), ..Default::default() }])
+        Some(Shape { xfrm: Some(xfrm), kind: ShapeKind::Shape, geom, fill: Some(fill), line: Some(line), ..Default::default() })
     }
 
     fn image(&mut self, image: &usvg::Image, alpha: f64, clips: &[Clip<'_>]) -> Option<Shape> {
