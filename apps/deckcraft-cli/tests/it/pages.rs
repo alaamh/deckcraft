@@ -86,3 +86,22 @@ fn a_page_or_note_that_links_to_another_file_is_refused() {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+/// The render service runs a tool with its input as one file in the run's folder and no standard
+/// input, so the pages' JSON (the form `-` reads) can also be named as a `.json` file.
+#[test]
+fn the_pages_json_can_be_a_file_as_well_as_standard_input() {
+    let dir = temp_dir("json-file");
+    let json = serde_json::json!({ "pages": [{ "svg": svg(r##"<rect width="10" height="10" fill="#000000"/>"##), "notes": "Say this." }] });
+    let input = dir.join("in.json");
+    std::fs::write(&input, json.to_string()).unwrap();
+    let out = dir.join("out.pptx");
+    let o = Command::new(crate::deckcraft_cli()).arg("pages").arg(&input).arg(&out).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(std::fs::read(&out).unwrap().starts_with(b"PK"));
+    // A page that breaks the contract is still exit 2 with its words.
+    std::fs::write(&input, serde_json::json!({ "pages": [{ "svg": "<svg>" }] }).to_string()).unwrap();
+    let o = Command::new(crate::deckcraft_cli()).arg("pages").arg(&input).arg(dir.join("bad.pptx")).output().unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+    let _ = std::fs::remove_dir_all(dir);
+}
