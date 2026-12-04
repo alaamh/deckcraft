@@ -67,7 +67,7 @@ pub(crate) struct TextItem {
 type Node<'a, 'i> = roxmltree::Node<'a, 'i>;
 
 /// A property of `node`: its `style` declaration, else its attribute.
-fn own<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
+pub(crate) fn own<'a>(node: Node<'a, '_>, name: &str) -> Option<&'a str> {
     if let Some(style) = node.attribute("style") {
         for decl in style.split(';') {
             if let Some((k, v)) = decl.split_once(':')
@@ -192,13 +192,13 @@ fn collapse(s: &str) -> String {
             space = true;
             continue;
         }
-        if space && !out.is_empty() {
+        if space {
             out.push(' ');
         }
         space = false;
         out.push(c);
     }
-    if space && !out.is_empty() {
+    if space {
         out.push(' ');
     }
     out
@@ -249,6 +249,9 @@ impl<'i> Reader<'_, 'i> {
     }
 
     fn push(&mut self, node: Node<'_, 'i>, text: String) {
+        // One space between words, however the spans split them.
+        let after_space = self.lines.last().and_then(|l| l.spans.last()).is_none_or(|s| s.text.ends_with(' '));
+        let text = if after_space { text.trim_start().to_string() } else { text };
         if text.is_empty() || self.chars >= MAX_CHARS {
             return;
         }

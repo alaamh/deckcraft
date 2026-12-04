@@ -51,11 +51,20 @@ pub(crate) fn page(p: &mut Presentation, checked: &Checked, pt: f64) -> Result<D
 impl Walk<'_> {
     fn group(&mut self, g: &usvg::Group, alpha: f64) -> Vec<Shape> {
         let mut out = Vec::new();
+        // The markers of a drawing whose arrowheads are its outline's own ends come right after
+        // it, as a group of their own.
+        let mut skip_markers = false;
         for node in g.children() {
             if self.count >= MAX_SHAPES {
                 break;
             }
+            let after_arrow = std::mem::take(&mut skip_markers);
             match node {
+                usvg::Node::Group(child) if after_arrow && child.id().is_empty() => {}
+                usvg::Node::Path(path) if self.checked.arrows.contains_key(path.id()) => {
+                    skip_markers = true;
+                    out.extend(self.path(path, alpha).into_iter().flatten());
+                }
                 usvg::Node::Group(child) => out.extend(self.child_group(child, alpha)),
                 usvg::Node::Path(path) => out.extend(self.path(path, alpha).into_iter().flatten()),
                 usvg::Node::Image(image) => out.extend(self.image(image, alpha, &[])),
@@ -71,6 +80,14 @@ impl Walk<'_> {
             return self.image(image, alpha, &clips);
         }
         let mut children = self.group(g, alpha);
+        if !g.filters().is_empty() {
+            let scale = scale_of(self.page * to_affine(g.abs_transform()));
+            if let Some(fx) = paint::effects(g.filters(), scale) {
+                for c in &mut children {
+                    c.effects = Some(fx.clone());
+                }
+            }
+        }
         match children.len() {
             0 => None,
             1 => children.pop(),
@@ -97,7 +114,12 @@ impl Walk<'_> {
         }
         self.count += 1;
         let parts = shapes::decompose(ts);
+        let straight = shapes::straight(&local, ts);
         let (xfrm, geom, frame_ts, frame) = match (shapes::classify(&local), parts) {
+            _ if straight.is_some() => {
+                let (x, g) = straight?;
+                (x, g, ts, Rect::new(x.x, x.y, x.x + x.w, x.y + x.h))
+            }
             (Some(prim), Some(parts)) => {
                 let r = prim_rect(&prim);
                 (shapes::frame(r, ts, &parts), shapes::preset(&prim, &parts), Affine::IDENTITY, r)
@@ -109,7 +131,11 @@ impl Walk<'_> {
         };
         let fill = fill.map_or(Fill::None, |f| paint::fill(f.paint(), alpha * f64::from(f.opacity().get()), frame_ts, frame));
         let scale = parts.map_or_else(|| scale_of(ts), |p| (p.sx * p.sy).sqrt());
-        let line = paint::line(path.stroke(), alpha, scale, frame_ts, frame);
+        let mut line = paint::line(path.stroke(), alpha, scale, frame_ts, frame);
+        if let Some(ends) = self.checked.arrows.get(path.id()) {
+            line.head = ends.head.clone();
+            line.tail = ends.tail.clone();
+        }
         Some(vec![Shape { xfrm: Some(xfrm), kind: ShapeKind::Shape, geom, fill: Some(fill), line: Some(line), ..Default::default() }])
     }
 

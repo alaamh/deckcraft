@@ -3,7 +3,7 @@
 
 use deckcraft_model::style::GradientShape;
 use deckcraft_model::text::{Align, RunKind, Spacing};
-use deckcraft_model::{Background, Fill, Geom, Presentation, Shape, ShapeKind};
+use deckcraft_model::{Background, Fill, Geom, Presentation, Shape, ShapeKind, TextBody};
 use deckcraft_svgdeck::{Error, Page, PageError, compile};
 
 fn page(body: &str) -> String {
@@ -273,4 +273,47 @@ fn a_compiled_deck_survives_a_save_to_pptx_and_back() {
     assert_eq!(count(&back), count(&p));
     assert_eq!(back.slides.first().map(|s| s.notes_text()), Some("Notes.".to_string()));
     assert!(back.slides.first().is_some_and(|s| s.background.is_some()));
+}
+
+#[test]
+fn a_drop_shadow_becomes_an_outer_shadow_and_an_unshifted_blur_a_glow() {
+    let p = one(r##"<defs><filter id="s"><feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000000" flood-opacity="0.2"/></filter>
+        <filter id="g"><feGaussianBlur in="SourceAlpha" stdDeviation="6" result="b"/><feFlood flood-color="#38BDF8" flood-opacity="0.45" result="c"/>
+        <feComposite in="c" in2="b" operator="in" result="o"/><feMerge><feMergeNode in="o"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>
+        <rect x="80" y="120" width="320" height="200" fill="#FFFFFF" filter="url(#s)"/>
+        <text x="900" y="200" font-size="48" fill="#0B2545" filter="url(#g)">92</text>"##);
+    let fx: Vec<_> = shapes(&p).iter().map(|s| s.effects.clone().unwrap_or_default()).collect();
+    let shadow = fx.first().and_then(|f| f.outer_shadow.clone());
+    // Straight down, as far as the page moved it, blurred wider than it moved.
+    assert!(shadow.as_ref().is_some_and(|s| (s.dir - 90.0).abs() < 0.01 && (s.dist - 4.5).abs() < 0.01 && s.blur > s.dist), "{shadow:?}");
+    assert!(fx.get(1).is_some_and(|f| f.glow.is_some() && f.outer_shadow.is_none()), "{fx:?}");
+}
+
+#[test]
+fn an_arrowhead_marker_becomes_the_lines_own_end_and_no_extra_shape() {
+    let p = one(
+        r##"<defs><marker id="a" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#404040"/></marker></defs>
+        <line x1="600" y1="424" x2="300" y2="424" stroke="#404040" stroke-width="3" marker-end="url(#a)"/>"##,
+    );
+    assert_eq!(shapes(&p).len(), 1);
+    let sh = shapes(&p).first().cloned().unwrap_or_default();
+    assert_eq!(sh.geom.preset_name(), Some("line"));
+    // Drawn right to left: the frame is flipped, not turned.
+    assert!(sh.xfrm.is_some_and(|x| x.flip_h && !x.flip_v && x.rot == 0.0), "{:?}", sh.xfrm);
+    let line = sh.line.unwrap_or_default();
+    assert_eq!(line.tail.map(|e| e.kind), Some("triangle".to_string()));
+    assert!(line.head.is_none());
+}
+
+#[test]
+fn spans_keep_one_space_between_words_and_a_line_placed_elsewhere_is_a_box_of_its_own() {
+    let p = one(
+        r##"<text x="700" y="430" font-size="20">Plain <tspan font-weight="bold">bold</tspan> and <tspan font-style="italic">italic</tspan> words</text>
+        <text x="200" y="440" font-size="16" text-anchor="middle"><tspan x="200" dy="0">Design</tspan><tspan x="520" dy="22">Build</tspan></text>"##,
+    );
+    let boxes = texts(&p);
+    let all: Vec<String> = boxes.iter().map(|b| b.text.as_ref().map(TextBody::text).unwrap_or_default()).collect();
+    assert_eq!(all, ["Plain bold and italic words", "Design", "Build"]);
+    let centres: Vec<f64> = boxes.iter().skip(1).filter_map(|b| b.xfrm).map(|x| x.x + x.w / 2.0).collect();
+    assert!((centres[0] - 150.0).abs() < 1.0 && (centres[1] - 390.0).abs() < 1.0, "{centres:?}");
 }

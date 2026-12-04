@@ -35,7 +35,19 @@ pub(crate) struct Checked {
     pub svg: String,
     /// The texts set aside, by marker number.
     pub texts: Vec<TextItem>,
+    /// The arrowheads of drawings with `marker-start` or `marker-end`, by the drawing's id.
+    pub arrows: std::collections::HashMap<String, Arrows>,
 }
+
+/// The ends a drawing's markers give its outline (ECMA-376 Part 1, 20.1.8.38 and 20.1.8.57).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Arrows {
+    pub head: Option<deckcraft_model::style::LineEnd>,
+    pub tail: Option<deckcraft_model::style::LineEnd>,
+}
+
+/// Prefix of the id given to a drawing with markers that has none.
+const ARROW_MARK: &str = "__deckcraft_arrow_";
 
 fn limits() -> craft_svg::tree::Limits {
     craft_svg::tree::Limits { bytes: MAX_PAGE_BYTES, allow_dtd: false, ..Default::default() }
@@ -90,8 +102,8 @@ pub(crate) fn check(svg: &str, first: &Canvas) -> Result<Checked, PageError> {
             check_image(node)?;
         }
     }
-    let (svg, texts) = set_text_aside(svg, &doc);
-    Ok(Checked { svg, texts })
+    let (svg, texts, arrows) = rewrite(svg, &doc);
+    Ok(Checked { svg, texts, arrows })
 }
 
 fn href<'a>(node: roxmltree::Node<'a, '_>) -> Option<&'a str> {
@@ -107,33 +119,95 @@ fn check_image(node: roxmltree::Node<'_, '_>) -> Result<(), PageError> {
 }
 
 /// The page with every outermost `<text>` replaced by a marker path carrying its transform, and
-/// the texts read out in marker order.
-fn set_text_aside(svg: &str, doc: &roxmltree::Document<'_>) -> (String, Vec<TextItem>) {
-    let mut out = String::with_capacity(svg.len());
+/// an id on every drawing with markers that has none; the texts read out in marker order and
+/// the arrowheads by id.
+fn rewrite(svg: &str, doc: &roxmltree::Document<'_>) -> (String, Vec<TextItem>, std::collections::HashMap<String, Arrows>) {
+    // (start, end, replacement), in document order.
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut texts = Vec::new();
-    let mut at = 0;
-    let outermost = doc
-        .root_element()
-        .descendants()
-        .filter(|n| n.is_element() && n.tag_name().name() == "text" && !n.ancestors().skip(1).any(|a| a.tag_name().name() == "text"));
-    for node in outermost {
+    let mut arrows = std::collections::HashMap::new();
+    for node in doc.root_element().descendants().filter(roxmltree::Node::is_element) {
         let range = node.range();
-        let (Some(before), true) = (svg.get(at..range.start), range.start >= at) else { continue };
-        out.push_str(before);
-        if let Some(item) = text::read(node, doc) {
-            out.push_str(&marker(texts.len(), node));
-            texts.push(item);
+        if edits.last().is_some_and(|e| range.start < e.1) {
+            continue;
         }
-        at = range.end;
+        if node.tag_name().name() == "text" {
+            let mark = text::read(node, doc).map(|item| {
+                texts.push(item);
+                marker(texts.len() - 1, node)
+            });
+            edits.push((range.start, range.end, mark.unwrap_or_default()));
+            continue;
+        }
+        let Some(ends) = arrow_ends(node, doc) else { continue };
+        let id = match node.attribute("id") {
+            Some(id) => id.to_string(),
+            None => {
+                let id = format!("{ARROW_MARK}{}", arrows.len());
+                let at = range.start
+                    + 1
+                    + svg.get(range.start + 1..).and_then(|r| r.find(|c: char| c.is_whitespace() || c == '/' || c == '>')).unwrap_or(0);
+                edits.push((at, at, format!(r#" id="{id}""#)));
+                id
+            }
+        };
+        arrows.insert(id, ends);
+    }
+    let mut out = String::with_capacity(svg.len() + edits.len() * 64);
+    let mut at = 0;
+    for (start, end, with) in edits {
+        out.push_str(svg.get(at..start).unwrap_or_default());
+        out.push_str(&with);
+        at = end;
     }
     out.push_str(svg.get(at..).unwrap_or_default());
-    (out, texts)
+    (out, texts, arrows)
+}
+
+/// The `<marker>` a property names, by `url(#id)`.
+fn marker_of<'a, 'i>(node: roxmltree::Node<'a, 'i>, doc: &'a roxmltree::Document<'i>, name: &str) -> Option<roxmltree::Node<'a, 'i>> {
+    let v = text::own(node, name)?;
+    let id = v.strip_prefix("url(")?.split(')').next()?.trim().trim_matches(['"', '\'']).strip_prefix('#')?;
+    doc.descendants().find(|n| n.tag_name().name() == "marker" && n.attribute("id") == Some(id))
+}
+
+fn arrow_ends(node: roxmltree::Node<'_, '_>, doc: &roxmltree::Document<'_>) -> Option<Arrows> {
+    if !matches!(node.tag_name().name(), "line" | "path" | "polyline") {
+        return None;
+    }
+    let head = marker_of(node, doc, "marker-start").map(line_end);
+    let tail = marker_of(node, doc, "marker-end").map(line_end);
+    (head.is_some() || tail.is_some()).then_some(Arrows { head, tail })
+}
+
+/// The DrawingML end that looks most like a marker's drawing, sized by the marker's width in
+/// outline widths.
+fn line_end(marker: roxmltree::Node<'_, '_>) -> deckcraft_model::style::LineEnd {
+    let shape =
+        marker.descendants().find(|n| matches!(n.tag_name().name(), "path" | "polygon" | "polyline" | "circle" | "ellipse" | "rect" | "line"));
+    let filled = shape.is_some_and(|s| text::own(s, "fill") != Some("none"));
+    let kind = match shape.map(|s| s.tag_name().name()) {
+        Some("circle" | "ellipse") => "oval",
+        Some("rect") => "diamond",
+        Some("polyline" | "line") => "arrow",
+        _ if !filled => "arrow",
+        _ => "triangle",
+    };
+    let width = marker.attribute("markerWidth").and_then(|w| w.trim().parse::<f64>().ok()).unwrap_or(3.0);
+    let size = if width <= 2.5 {
+        "sm"
+    } else if width <= 4.5 {
+        "med"
+    } else {
+        "lg"
+    };
+    deckcraft_model::style::LineEnd { kind: kind.into(), w: size.into(), len: size.into() }
 }
 
 /// A path the parser keeps (it is painted, faintly) whose transform is the text's own.
 fn marker(index: usize, node: roxmltree::Node<'_, '_>) -> String {
     let mut m = format!(r##"<path id="{TEXT_MARK}{index}" d="M0 0L1 0L1 1Z" fill="#000000" fill-opacity="0.01""##);
-    for name in ["transform", "display", "visibility"] {
+    for name in ["transform", "display", "visibility", "filter"] {
         if let Some(v) = node.attribute(name) {
             m.push_str(&format!(r#" {name}="{}""#, escape(v)));
         }
