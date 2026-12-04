@@ -1,6 +1,6 @@
 //! DeckCraft desktop app.
 //!
-//! Usage: `deckcraft [--control <port>] [--control-token <token> | --control-token-file <path>] [--sample] [--show] [files…]`
+//! Usage: `deckcraft [--control <port>] [--control-token <token> | --control-token-file <path>] [--sample] [--show] [--view-only] [files…]`
 //! A PowerPoint Show (`.ppsx`) given last starts its slide show, as a double-click does in PowerPoint.
 //! `deckcraft --help` prints the flags and exits. `deckcraft --version` prints the version and exits.
 //!
@@ -105,13 +105,15 @@ fn decode_png(bytes: &[u8]) -> Option<ClipboardImage> {
 }
 
 const USAGE: &str = "\
-Usage: deckcraft [--control PORT] [--control-token TOKEN | --control-token-file PATH] [--sample] [--show] [FILE...]
+Usage: deckcraft [--control PORT] [--control-token TOKEN | --control-token-file PATH] [--sample] [--show] [--view-only] [FILE...]
 
   --control PORT           JSON control server on 127.0.0.1:PORT
   --control-token TOKEN    authenticate with a 64-character hexadecimal token
   --control-token-file PATH  read the control token from a file
   --sample                 open the sample presentation
   --show                   start the slide show
+  --view-only              open the files for reading only: every change is refused, nothing
+                           lifts the lock, and no unsaved work from an earlier run is reopened
   --help, -h               print this help and exit
   --version, -V            print the version and exit
 
@@ -121,7 +123,7 @@ A PowerPoint Show (.ppsx) given last starts its slide show.
 enum Startup {
     Help,
     Version,
-    Run { control: ControlOptions, files: Vec<String>, sample: bool, show: bool },
+    Run { control: ControlOptions, files: Vec<String>, sample: bool, show: bool, view_only: bool },
 }
 
 /// `--help` and `--version` leave before the window and the log file.
@@ -130,6 +132,7 @@ fn startup(nightly: bool, args: impl IntoIterator<Item = String>) -> Result<Star
     let mut files = Vec::new();
     let mut sample = false;
     let mut show = false;
+    let mut view_only = false;
     let mut args = args.into_iter();
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -159,6 +162,7 @@ fn startup(nightly: bool, args: impl IntoIterator<Item = String>) -> Result<Star
             }
             "--sample" => sample = true,
             "--show" => show = true,
+            "--view-only" => view_only = true,
             "--version" | "-V" => return Ok(Startup::Version),
             "--help" | "-h" => return Ok(Startup::Help),
             // The process serial number older macOS adds when Finder launches the app.
@@ -173,7 +177,7 @@ fn startup(nightly: bool, args: impl IntoIterator<Item = String>) -> Result<Star
         ControlOptions::resolve(flags, &names).map_err(|e| e.to_string())?
     };
     control.check(&FlagNames::default(), &names).map_err(|e| e.to_string())?;
-    Ok(Startup::Run { control, files, sample, show })
+    Ok(Startup::Run { control, files, sample, show, view_only })
 }
 
 fn app_icon() -> Option<egui::IconData> {
@@ -302,7 +306,7 @@ fn main() -> eframe::Result {
         eprintln!("error: {error}\nFor more information, try '--help'.");
         std::process::exit(USAGE_EXIT_CODE);
     });
-    let (control, files, sample, show) = match launch {
+    let (control, files, sample, show, view_only) = match launch {
         Startup::Help => {
             print!("{USAGE}");
             return Ok(());
@@ -311,7 +315,7 @@ fn main() -> eframe::Result {
             println!("deckcraft {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Startup::Run { control, files, sample, show } => (control, files, sample, show),
+        Startup::Run { control, files, sample, show, view_only } => (control, files, sample, show, view_only),
     };
     log::info!("DeckCraft {} ({} {})", deckcraft_ui_egui::flavor::version(), std::env::consts::OS, std::env::consts::ARCH);
 
@@ -437,8 +441,14 @@ fn main() -> eframe::Result {
                 // Nightly is managed by ArtCraft Launcher: no self-update prompt or stable feed.
                 app.enable_update_checks();
             }
-            // AutoRecover: reopen what a previous run left unsaved, then keep it current.
-            if std::env::var_os("DECKCRAFT_NO_RECOVERY").is_none() {
+            // `--view-only`: the lock before any file opens. An app that can't lock doesn't start,
+            // so a file meant for reading is never shown editable.
+            if view_only {
+                app.session.execute("file.viewOnly", &serde_json::json!({})).map_err(|e| format!("view only: {e}"))?;
+            }
+            // AutoRecover: reopen what a previous run left unsaved, then keep it current. A
+            // reader's window reopens nothing.
+            if !view_only && std::env::var_os("DECKCRAFT_NO_RECOVERY").is_none() {
                 app.session.recovery_dir = app_dirs::recovery_dir();
                 if let Ok(v) = app.session.execute("file.recovery.open", &serde_json::json!({}))
                     && let Some(n) = v.get("opened").and_then(|o| o.as_array()).map(Vec::len).filter(|n| *n > 0)
@@ -519,6 +529,14 @@ mod tests {
         app.app.leave();
         eframe::App::on_exit(&mut app);
         assert_eq!(runs.get(), 1, "repeating the exit path must not repeat its hook");
+    }
+
+    #[test]
+    fn view_only_is_a_flag_and_not_a_file() {
+        let launch = startup(true, ["--view-only".to_string(), "talk.pptx".to_string()]).unwrap();
+        assert!(matches!(&launch, Startup::Run { view_only: true, files, .. } if files == &["talk.pptx".to_string()]));
+        let launch = startup(true, ["talk.pptx".to_string()]).unwrap();
+        assert!(matches!(launch, Startup::Run { view_only: false, .. }));
     }
 
     #[test]
