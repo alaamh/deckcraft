@@ -1,0 +1,431 @@
+//! Drawn pages compiled into a presentation: what each kind of drawing becomes, the page
+//! contract, and the deck surviving a save to `.pptx` and back.
+
+use deckcraft_model::style::GradientShape;
+use deckcraft_model::text::{Align, RunKind, Spacing};
+use deckcraft_model::{Background, Fill, Geom, Presentation, Shape, ShapeKind, TextBody};
+use deckcraft_svgdeck::{Error, Page, PageError, compile};
+
+fn page(body: &str) -> String {
+    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" font-family="Arial">{body}</svg>"#)
+}
+
+fn one(body: &str) -> Presentation {
+    let svg = page(body);
+    match compile(&[Page { svg: &svg, notes: None }]) {
+        Ok(p) => p,
+        Err(e) => panic!("compile: {e}"),
+    }
+}
+
+fn shapes(p: &Presentation) -> &[Shape] {
+    p.slides.first().map(|s| s.shapes.as_slice()).unwrap_or_default()
+}
+
+fn texts(p: &Presentation) -> Vec<&Shape> {
+    let mut out = vec![];
+    deckcraft_model::walk(shapes(p), &mut |s, _| {
+        if s.text_box {
+            out.push(s);
+        }
+    });
+    out
+}
+
+fn refused(pages: &[&str]) -> Error {
+    let owned: Vec<String> = pages.iter().map(|b| b.to_string()).collect();
+    let list: Vec<Page<'_>> = owned.iter().map(|svg| Page { svg, notes: None }).collect();
+    match compile(&list) {
+        Ok(_) => panic!("compiled a page that breaks the contract"),
+        Err(e) => e,
+    }
+}
+
+#[test]
+fn the_canvas_sets_the_slide_size_at_three_quarters_of_a_point_per_pixel() {
+    let p = one(r##"<rect x="10" y="10" width="100" height="50" fill="#FF0000"/>"##);
+    assert!((p.slide_size.width - 960.0).abs() < 0.01 && (p.slide_size.height - 540.0).abs() < 0.01);
+    let x = shapes(&p).first().and_then(|s| s.xfrm).unwrap_or_default();
+    assert!((x.x - 7.5).abs() < 0.01 && (x.w - 75.0).abs() < 0.01, "{x:?}");
+}
+
+#[test]
+fn a_full_page_rectangle_drawn_first_becomes_the_background() {
+    let p = one(r##"<rect width="1280" height="720" fill="#102030"/><rect x="10" y="10" width="20" height="20" fill="#FFFFFF"/>"##);
+    let slide = p.slides.first().map(|s| (s.background.clone(), s.shapes.len()));
+    assert!(matches!(slide, Some((Some(Background::Fill { fill: Fill::Solid { .. } }), 1))), "{slide:?}");
+    // Drawn later, it stays a shape: it covers what is under it.
+    let p =
+        one(r##"<rect x="10" y="10" width="20" height="20" fill="#FFFFFF"/><rect width="1280" height="720" fill="#102030" fill-opacity="0.5"/>"##);
+    assert_eq!(shapes(&p).len(), 2);
+}
+
+#[test]
+fn rectangles_rounded_rectangles_and_circles_stay_presets_and_other_drawings_become_freeforms() {
+    let p = one(r##"<rect x="0" y="0" width="100" height="50" fill="#111111"/>
+        <rect x="200" y="0" width="300" height="200" rx="20" fill="#222222"/>
+        <circle cx="700" cy="100" r="40" fill="#333333"/>
+        <polygon points="900,10 950,90 850,90" fill="#444444"/>"##);
+    let geoms: Vec<&Geom> = shapes(&p).iter().map(|s| &s.geom).collect();
+    assert!(matches!(geoms.as_slice(), [Geom::Preset { .. }, Geom::Preset { .. }, Geom::Preset { .. }, Geom::Custom { .. }]), "{geoms:?}");
+    let names: Vec<Option<&str>> = geoms.iter().map(|g| g.preset_name()).collect();
+    assert_eq!(names, [Some("rect"), Some("roundRect"), Some("ellipse"), None]);
+    // The corner is a small share of the short side, not none and not the most there is.
+    let adj = match geoms.get(1) {
+        Some(Geom::Preset { adj, .. }) => adj.first().copied().unwrap_or_default(),
+        _ => 0.0,
+    };
+    assert!(adj > 0.0 && adj < 50_000.0, "{adj}");
+}
+
+#[test]
+fn a_turned_rectangle_keeps_its_size_and_turns_its_frame() {
+    let p = one(r##"<rect x="100" y="100" width="200" height="60" fill="#123456" transform="rotate(-10 200 130)"/>"##);
+    let x = shapes(&p).first().and_then(|s| s.xfrm).unwrap_or_default();
+    assert!((x.w - 150.0).abs() < 0.01 && (x.h - 45.0).abs() < 0.01, "{x:?}");
+    assert!((x.rot - 350.0).abs() < 0.01, "{x:?}");
+}
+
+#[test]
+fn text_becomes_a_text_box_whose_anchor_stays_where_the_page_put_it() {
+    let p = one(r##"<text x="100" y="200" font-size="40" font-weight="bold" fill="#1F3864">Left</text>
+        <text x="640" y="400" font-size="40" text-anchor="middle">Centred title</text>
+        <text x="1200" y="600" font-size="40" text-anchor="end" font-style="italic">Right</text>"##);
+    let boxes = texts(&p);
+    assert_eq!(boxes.len(), 3);
+    let frames: Vec<_> = boxes.iter().filter_map(|b| b.xfrm).collect();
+    let (left, mid, right) = (frames[0], frames[1], frames[2]);
+    assert!((left.x - 75.0).abs() < 1.0, "{left:?}");
+    assert!((mid.x + mid.w / 2.0 - 480.0).abs() < 1.0, "{mid:?}");
+    assert!((right.x + right.w - 900.0).abs() < 1.0, "{right:?}");
+    // The first baseline is below the box's top and above its bottom.
+    assert!(left.y < 150.0 && left.y + left.h > 150.0, "{left:?}");
+    let aligns: Vec<Option<Align>> = boxes.iter().map(|b| b.text.as_ref().and_then(|t| t.paragraphs.first()).and_then(|p| p.props.align)).collect();
+    assert_eq!(aligns, [Some(Align::Left), Some(Align::Center), Some(Align::Right)]);
+    let run =
+        boxes[0].text.as_ref().and_then(|t| t.paragraphs.first()).and_then(|p| p.runs.first()).map(|r| (r.text.clone(), r.props.size, r.props.bold));
+    assert_eq!(run, Some(("Left".to_string(), Some(30.0), Some(true))));
+}
+
+#[test]
+fn tspans_on_new_lines_become_line_breaks_spaced_as_drawn() {
+    let p =
+        one(r##"<text x="100" y="100" font-size="20"><tspan x="100" dy="0">First line</tspan><tspan x="100" dy="30">second line</tspan></text>"##);
+    let body = texts(&p).first().and_then(|b| b.text.clone()).unwrap_or_default();
+    let para = body.paragraphs.first().cloned().unwrap_or_default();
+    let kinds: Vec<RunKind> = para.runs.iter().map(|r| r.kind.clone()).collect();
+    assert_eq!(kinds, [RunKind::Text, RunKind::Break, RunKind::Text]);
+    assert_eq!(para.props.line_spacing, Some(Spacing::Pts(22.5)));
+    assert_eq!(body.text().replace('\u{b}', "|"), "First line|second line");
+}
+
+#[test]
+fn a_group_of_drawings_is_a_group_and_its_opacity_reaches_what_it_holds() {
+    let p = one(
+        r##"<g opacity="0.5"><rect x="0" y="0" width="10" height="10" fill="#FF0000"/><rect x="20" y="0" width="10" height="10" fill="#00FF00"/></g>"##,
+    );
+    let Some(ShapeKind::Group { children, .. }) = shapes(&p).first().map(|s| &s.kind) else { panic!("no group") };
+    assert_eq!(children.len(), 2);
+    let alpha = match children.first().and_then(|c| c.fill.as_ref()) {
+        Some(Fill::Solid { color }) => color.alpha(),
+        _ => 1.0,
+    };
+    assert!((alpha - 0.5).abs() < 0.01, "{alpha}");
+}
+
+#[test]
+fn gradients_stay_gradients_in_the_direction_drawn() {
+    let p = one(
+        r##"<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#000000"/><stop offset="1" stop-color="#FFFFFF"/></linearGradient>
+        <radialGradient id="r"><stop offset="0" stop-color="#FFFFFF"/><stop offset="1" stop-color="#0000FF"/></radialGradient></defs>
+        <rect x="10" y="10" width="200" height="100" fill="url(#g)"/><circle cx="500" cy="300" r="50" fill="url(#r)"/>"##,
+    );
+    let shapes = shapes(&p);
+    let lin = match shapes.first().and_then(|s| s.fill.as_ref()) {
+        Some(Fill::Gradient(g)) => Some((g.stops.len(), g.shape.clone())),
+        _ => None,
+    };
+    // Top to bottom: a quarter turn clockwise.
+    assert!(matches!(lin, Some((2, GradientShape::Linear { angle, .. })) if (angle - 90.0).abs() < 0.01), "{lin:?}");
+    let radial = shapes.get(1).and_then(|s| s.fill.as_ref());
+    assert!(matches!(radial, Some(Fill::Gradient(g)) if matches!(g.shape, GradientShape::Path { .. })), "{radial:?}");
+}
+
+#[test]
+fn a_dashed_round_capped_outline_keeps_its_dashes_and_caps() {
+    let p = one(
+        r##"<path d="M10 10 C 100 100, 200 0, 300 50" stroke="#C00000" stroke-width="4" stroke-dasharray="8 4" stroke-linecap="round" fill="none"/>"##,
+    );
+    let sh = shapes(&p).first().cloned().unwrap_or_default();
+    assert!(matches!(sh.geom, Geom::Custom { .. }));
+    assert!(matches!(sh.fill, Some(Fill::None)));
+    let line = sh.line.unwrap_or_default();
+    assert_eq!(line.width, Some(3.0));
+    assert_eq!(line.cap, Some(deckcraft_model::style::LineCap::Round));
+    assert!(
+        matches!(line.dash, Some(deckcraft_model::style::Dash::Custom { ref pattern }) if pattern.first() == Some(&(2.0, 1.0))),
+        "{:?}",
+        line.dash
+    );
+}
+
+/// A 2 by 2 PNG made here (no fixture).
+fn png() -> String {
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0x90, 0x77,
+        0x53, 0xde, 0, 0, 0, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0, 0, 0x03, 0x01, 0x01, 0, 0x18, 0xdd, 0x8d, 0xb0, 0,
+        0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for c in PNG.chunks(3) {
+        let n = c.iter().enumerate().fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            out.push(if i <= c.len() { B64[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+#[test]
+fn an_embedded_picture_becomes_a_picture_in_the_frame_its_aspect_gives_it() {
+    let p = one(&format!(r#"<image x="100" y="100" width="200" height="100" href="data:image/png;base64,{}"/>"#, png()));
+    let sh = shapes(&p).first().cloned().unwrap_or_default();
+    assert!(matches!(sh.kind, ShapeKind::Picture { .. }), "{:?}", sh.kind);
+    // A square picture in a 2:1 box is drawn square, centred.
+    let x = sh.xfrm.unwrap_or_default();
+    assert!((x.w - x.h).abs() < 0.01 && (x.x + x.w / 2.0 - 150.0).abs() < 0.01, "{x:?}");
+    assert_eq!(p.media.len(), 1);
+}
+
+#[test]
+fn speaker_notes_go_with_their_page() {
+    let a = page(r##"<rect x="0" y="0" width="10" height="10" fill="#000000"/>"##);
+    let p = compile(&[Page { svg: &a, notes: Some("Say hello.") }, Page { svg: &a, notes: None }]).unwrap_or_else(|e| panic!("{e}"));
+    let notes: Vec<String> = p.slides.iter().map(|s| s.notes_text()).collect();
+    assert_eq!(notes, ["Say hello.", ""]);
+}
+
+#[test]
+fn pages_that_break_the_contract_are_refused_with_their_number_and_reason() {
+    let good = page(r##"<rect width="10" height="10" fill="#000000"/>"##);
+    let cases: [(&[&str], usize, PageError); 6] = [
+        (&[r#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="1" height="1"/></svg>"#], 1, PageError::NoViewBox),
+        (
+            &[&good, r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 800 600"><rect width="1" height="1"/></svg>"#],
+            2,
+            PageError::CanvasDiffers { found: "800 by 600".into(), first: "1280 by 720".into() },
+        ),
+        (&[&page(r#"<foreignObject width="10" height="10"/>"#)], 1, PageError::Forbidden("foreignObject".into())),
+        (
+            &[&page(r#"<image width="10" height="10" href="https://example.com/a.png"/>"#)],
+            1,
+            PageError::ExternalImage("https://example.com/a.png".into()),
+        ),
+        (
+            &[r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720" transform="scale(2)"><rect width="1" height="1"/></svg>"#],
+            1,
+            PageError::RootTransform,
+        ),
+        (&[&page("")], 1, PageError::Empty),
+    ];
+    for (pages, at, reason) in cases {
+        assert_eq!(refused(pages), Error::Page { page: at, reason });
+    }
+    assert_eq!(refused(&[]), Error::NoPages);
+}
+
+#[test]
+fn hostile_pages_are_refused_or_compiled_and_never_panic() {
+    let deep = format!("{}{}", "<g>".repeat(5000), "</g>".repeat(5000));
+    let inputs = [
+        String::new(),
+        "not svg".into(),
+        "<svg".into(),
+        page(&deep),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1e300 1e300"><rect width="1" height="1"/></svg>"#.into(),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 -5 10"/>"#.into(),
+        page(r#"<text x="NaN" y="1e400" font-size="-3">x</text>"#),
+        page(r#"<rect width="1e308" height="1e308" fill="red" stroke="red" stroke-width="1e308" stroke-dasharray="0 0"/>"#),
+        page(r#"<!DOCTYPE svg [<!ENTITY a "aaaaaaaaaa">]><text>&a;</text>"#),
+    ];
+    for svg in &inputs {
+        let _ = compile(&[Page { svg, notes: None }]);
+    }
+}
+
+#[test]
+fn a_compiled_deck_survives_a_save_to_pptx_and_back() {
+    let a = page(
+        r##"<rect width="1280" height="720" fill="#F7F9FC"/><g><rect x="80" y="160" width="340" height="420" rx="16" fill="#FFFFFF" stroke="#D0D7E2" stroke-width="2"/>
+        <text x="110" y="300" font-size="26" font-weight="bold" fill="#1F3864">Faster service</text></g>
+        <path d="M900 600 L960 520 L1020 600 Z" fill="#A9D18E"/>"##,
+    );
+    let p = compile(&[Page { svg: &a, notes: Some("Notes.") }]).unwrap_or_else(|e| panic!("{e}"));
+    let bytes = deckcraft_pptx::export(&p).unwrap_or_else(|e| panic!("{e}"));
+    let back = deckcraft_pptx::import(&bytes).unwrap_or_else(|e| panic!("{e}"));
+    let count = |p: &Presentation| {
+        let mut n = 0;
+        deckcraft_model::walk(shapes(p), &mut |_, _| n += 1);
+        n
+    };
+    assert_eq!(back.slides.len(), 1);
+    assert_eq!(count(&back), count(&p));
+    assert_eq!(back.slides.first().map(|s| s.notes_text()), Some("Notes.".to_string()));
+    assert!(back.slides.first().is_some_and(|s| s.background.is_some()));
+}
+
+#[test]
+fn a_drop_shadow_becomes_an_outer_shadow_and_an_unshifted_blur_a_glow() {
+    let p = one(r##"<defs><filter id="s"><feDropShadow dx="0" dy="6" stdDeviation="8" flood-color="#000000" flood-opacity="0.2"/></filter>
+        <filter id="g"><feGaussianBlur in="SourceAlpha" stdDeviation="6" result="b"/><feFlood flood-color="#38BDF8" flood-opacity="0.45" result="c"/>
+        <feComposite in="c" in2="b" operator="in" result="o"/><feMerge><feMergeNode in="o"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>
+        <rect x="80" y="120" width="320" height="200" fill="#FFFFFF" filter="url(#s)"/>
+        <text x="900" y="200" font-size="48" fill="#0B2545" filter="url(#g)">92</text>"##);
+    let fx: Vec<_> = shapes(&p).iter().map(|s| s.effects.clone().unwrap_or_default()).collect();
+    let shadow = fx.first().and_then(|f| f.outer_shadow.clone());
+    // Straight down, as far as the page moved it, blurred wider than it moved.
+    assert!(shadow.as_ref().is_some_and(|s| (s.dir - 90.0).abs() < 0.01 && (s.dist - 4.5).abs() < 0.01 && s.blur > s.dist), "{shadow:?}");
+    assert!(fx.get(1).is_some_and(|f| f.glow.is_some() && f.outer_shadow.is_none()), "{fx:?}");
+}
+
+#[test]
+fn an_arrowhead_marker_becomes_the_lines_own_end_and_no_extra_shape() {
+    let p = one(
+        r##"<defs><marker id="a" markerWidth="10" markerHeight="10" refX="9" refY="5" orient="auto"><path d="M0 0 L10 5 L0 10 Z" fill="#404040"/></marker></defs>
+        <line x1="600" y1="424" x2="300" y2="424" stroke="#404040" stroke-width="3" marker-end="url(#a)"/>"##,
+    );
+    assert_eq!(shapes(&p).len(), 1);
+    let sh = shapes(&p).first().cloned().unwrap_or_default();
+    assert_eq!(sh.geom.preset_name(), Some("line"));
+    // Drawn right to left: the frame is flipped, not turned.
+    assert!(sh.xfrm.is_some_and(|x| x.flip_h && !x.flip_v && x.rot == 0.0), "{:?}", sh.xfrm);
+    let line = sh.line.unwrap_or_default();
+    assert_eq!(line.tail.map(|e| e.kind), Some("triangle".to_string()));
+    assert!(line.head.is_none());
+}
+
+#[test]
+fn spans_keep_one_space_between_words_and_a_line_placed_elsewhere_is_a_box_of_its_own() {
+    let p = one(
+        r##"<text x="700" y="430" font-size="20">Plain <tspan font-weight="bold">bold</tspan> and <tspan font-style="italic">italic</tspan> words</text>
+        <text x="200" y="440" font-size="16" text-anchor="middle"><tspan x="200" dy="0">Design</tspan><tspan x="520" dy="22">Build</tspan></text>"##,
+    );
+    let boxes = texts(&p);
+    let all: Vec<String> = boxes.iter().map(|b| b.text.as_ref().map(TextBody::text).unwrap_or_default()).collect();
+    assert_eq!(all, ["Plain bold and italic words", "Design", "Build"]);
+    let centres: Vec<f64> = boxes.iter().skip(1).filter_map(|b| b.xfrm).map(|x| x.x + x.w / 2.0).collect();
+    assert!((centres[0] - 150.0).abs() < 1.0 && (centres[1] - 390.0).abs() < 1.0, "{centres:?}");
+}
+
+#[test]
+fn a_pill_is_a_rounded_rectangle_even_when_its_radius_overshoots_half_its_height() {
+    let p = one(r##"<rect x="-68" y="142" width="136" height="35" rx="18" fill="#D1FAE5" transform="translate(640 380)"/>"##);
+    let g = shapes(&p).first().map(|s| s.geom.clone());
+    assert!(matches!(g, Some(Geom::Preset { ref name, ref adj }) if name == "roundRect" && adj.first().is_some_and(|a| *a > 45_000.0)), "{g:?}");
+}
+
+#[test]
+fn a_few_long_dashes_around_a_ring_are_drawn_where_the_page_starts_them() {
+    // A donut quarter: one dash a quarter of the circumference, from twelve o'clock clockwise.
+    let c = 2.0 * std::f64::consts::PI * 100.0;
+    let p = one(&format!(
+        r##"<circle cx="500" cy="300" r="100" fill="none" stroke="#2563EB" stroke-width="40" stroke-dasharray="{} {c}" transform="rotate(-90 500 300)"/>"##,
+        c / 4.0
+    ));
+    let sh = shapes(&p).first().cloned().unwrap_or_default();
+    assert!(matches!(sh.geom, Geom::Custom { .. }) && matches!(sh.fill, Some(Fill::Solid { .. })), "{sh:?}");
+    // The quarter from twelve to three o'clock: right of and above the centre (in points).
+    let x = sh.xfrm.unwrap_or_default();
+    assert!(x.x >= 375.0 - 1.0 && x.y + x.h <= 225.0 + 16.0, "{x:?}");
+    // A fine dash pattern around a card stays a dashed outline on the preset.
+    let p =
+        one(r##"<rect x="80" y="160" width="340" height="420" rx="16" fill="#FFFFFF" stroke="#D0D7E2" stroke-width="2" stroke-dasharray="8 4"/>"##);
+    assert_eq!(shapes(&p).first().and_then(|s| s.geom.preset_name()), Some("roundRect"));
+}
+
+#[test]
+fn a_bullet_character_becomes_a_bullet_and_a_span_gap_a_fixed_space() {
+    let p = one(r##"<text x="100" y="100" font-size="12">• Peak activity</text>
+        <text x="100" y="200" font-size="14">Key:<tspan dx="8">finding</tspan></text>"##);
+    let boxes = texts(&p);
+    let para = boxes.first().and_then(|b| b.text.as_ref()).and_then(|t| t.paragraphs.first()).cloned().unwrap_or_default();
+    assert!(matches!(para.props.bullet, Some(deckcraft_model::text::Bullet::Char { ref char }) if char == "\u{2022}"));
+    assert_eq!(para.text(), "Peak activity");
+    assert_eq!(boxes.get(1).and_then(|b| b.text.as_ref()).map(TextBody::text), Some("Key:\u{a0}finding".to_string()));
+}
+
+#[test]
+fn lines_spaced_differently_start_a_paragraph_with_the_extra_space_before_it() {
+    let p = one(
+        r##"<text x="15" y="50" font-size="12">One<tspan x="15" dy="20">Two</tspan><tspan x="15" dy="25">Three</tspan><tspan x="15" dy="20">Four</tspan></text>"##,
+    );
+    let boxes = texts(&p);
+    assert_eq!(boxes.len(), 1);
+    let paras = boxes.first().and_then(|b| b.text.clone()).map(|t| t.paragraphs).unwrap_or_default();
+    let spacing: Vec<_> = paras.iter().map(|p| (p.props.line_spacing, p.props.space_before)).collect();
+    assert_eq!(spacing, [(Some(Spacing::Pts(15.0)), None), (Some(Spacing::Pts(15.0)), Some(Spacing::Pts(3.75)))]);
+}
+
+/// A 4 MiB page whose every span is painted with `url(#g)` and whose lines end with `url(#m)`,
+/// as many as the element bound allows, then empty comments up to the size bound, and the
+/// gradient and the marker defined last (review RV1206A-R-15: each lookup walked the page).
+fn url_page() -> String {
+    let mut body = String::with_capacity(deckcraft_svgdeck::MAX_PAGE_BYTES);
+    for t in 0..3 {
+        body.push_str(&format!(r#"<text x="10" y="{}" font-size="4">"#, 100 + t * 100));
+        body.push_str(&r#"<tspan fill="url(#g)">a</tspan>"#.repeat(6_000));
+        body.push_str("</text>");
+    }
+    for i in 0..1000 {
+        body.push_str(&format!(r#"<line x1="0" y1="{i}" x2="900" y2="{i}" stroke="black" marker-end="url(#m)"/>"#));
+    }
+    let defs = r##"<defs><linearGradient id="g"><stop offset="0" stop-color="#FF0000"/></linearGradient><marker id="m" markerWidth="4"><path d="M0 0L4 2L0 4Z"/></marker></defs>"##;
+    let room = deckcraft_svgdeck::MAX_PAGE_BYTES - page("").len() - body.len() - defs.len();
+    body.push_str(&"<!---->".repeat(room / 7));
+    body.push_str(defs);
+    page(&body)
+}
+
+#[test]
+fn a_page_of_url_paints_at_every_bound_compiles_in_linear_time() {
+    let svg = url_page();
+    assert!(svg.len() > deckcraft_svgdeck::MAX_PAGE_BYTES - 64 && svg.len() <= deckcraft_svgdeck::MAX_PAGE_BYTES);
+    let started = std::time::Instant::now();
+    let p = compile(&[Page { svg: &svg, notes: None }]);
+    let took = started.elapsed();
+    let Ok(p) = p else { panic!("compile: {:?}", p.err()) };
+    assert_eq!(texts(&p).len(), 3);
+    assert_eq!(shapes(&p).len(), 1003);
+    // One id lookup each: half a second in a test build. A walk of the page each took sixteen.
+    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+}
+
+#[test]
+fn pages_beyond_the_element_and_shape_bounds_are_refused() {
+    let many = page(&"<g/>".repeat(deckcraft_svgdeck::MAX_ELEMENTS));
+    assert!(many.len() < deckcraft_svgdeck::MAX_PAGE_BYTES);
+    assert_eq!(refused(&[&many]), Error::Page { page: 1, reason: PageError::TooManyElements(deckcraft_svgdeck::MAX_ELEMENTS) });
+    let texts = page(&r#"<text x="1" y="1">t</text>"#.repeat(deckcraft_svgdeck::MAX_SHAPES + 1));
+    assert_eq!(refused(&[&texts]), Error::Page { page: 1, reason: PageError::TooManyShapes(deckcraft_svgdeck::MAX_SHAPES) });
+    let rects = page(&r#"<rect width="1" height="1"/>"#.repeat(deckcraft_svgdeck::MAX_SHAPES + 1));
+    assert_eq!(refused(&[&rects]), Error::Page { page: 1, reason: PageError::TooManyShapes(deckcraft_svgdeck::MAX_SHAPES) });
+    // The deck as a whole: pages each within the element bound, more than the deck's in all.
+    let full = page(&format!(r#"{}<rect width="1" height="1"/>"#, "<g/>".repeat(deckcraft_svgdeck::MAX_ELEMENTS - 2)));
+    let per_page = deckcraft_svgdeck::MAX_ELEMENTS;
+    let over = deckcraft_svgdeck::MAX_DECK_ELEMENTS / per_page + 1;
+    assert_eq!(refused(&vec![full.as_str(); over]), Error::TooManyElements { page: over });
+    // And its bytes, refused before any page is read.
+    let mut big = page(r#"<rect width="1" height="1"/>"#);
+    big.push_str(&" ".repeat(deckcraft_svgdeck::MAX_PAGE_BYTES - big.len()));
+    let pages = vec![Page { svg: &big, notes: None }; deckcraft_svgdeck::MAX_DECK_BYTES / deckcraft_svgdeck::MAX_PAGE_BYTES + 1];
+    assert_eq!(compile(&pages).err(), Some(Error::TooLarge));
+}
+
+#[test]
+fn a_page_using_an_id_reserved_for_the_compiler_is_refused() {
+    for id in ["__deckcraft_text_0", "__deckcraft_arrow_0"] {
+        let svg = page(&format!(r##"<text x="1" y="10">Hi</text><path id="{id}" d="M0 0L9 0L9 9Z" fill="#000000"/>"##));
+        assert_eq!(refused(&[&svg]), Error::Page { page: 1, reason: PageError::ReservedId(id.into()) });
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "deckcraft-svgdeck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "DeckCraft drawn pages: a presentation compiled from one SVG page per slide into editable shapes, text boxes and pictures, written from the public SVG 1.1 and ECMA-376 standards"
+
+[lints]
+workspace = true
+
+[dependencies]
+craft-svg = { workspace = true }
+craft-drawingml = { workspace = true }
+deckcraft-model = { workspace = true }
+deckcraft-geom = { workspace = true }
+deckcraft-color = { workspace = true }
+deckcraft-text = { workspace = true }
+kurbo = { workspace = true }
+roxmltree = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+deckcraft-pptx = { workspace = true }

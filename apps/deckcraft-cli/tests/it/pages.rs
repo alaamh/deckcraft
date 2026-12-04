@@ -1,0 +1,107 @@
+//! `deckcraft-cli pages`: hostile drawn pages finish within a time and a memory budget, and a
+//! page or note that is a link to another file is refused (review RV1206A-R-15, RV1206A-R-39).
+//!
+//! The peak is read with the system's `time` (`-l` on macOS, `-v` with GNU time); where neither
+//! is there, the budget test has nothing to measure with and returns.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+/// Most resident memory one page may take, in bytes.
+const CEILING: u64 = 256 << 20;
+/// Longest one page may take in a test build.
+const WALL: Duration = Duration::from_secs(10);
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("deckcraft-cli-pages-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn svg(body: &str) -> String {
+    format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 720">{body}</svg>"#)
+}
+
+/// `deckcraft-cli pages DIR OUT` under the system's `time`: its output, its peak resident
+/// memory in bytes and how long it took.
+fn timed_pages(dir: &Path, out: &Path) -> Option<(Output, u64, Duration)> {
+    let (flag, unit) = if cfg!(target_os = "macos") { ("-l", 1) } else { ("-v", 1024) };
+    let started = Instant::now();
+    let o = Command::new("/usr/bin/time").arg(flag).arg(crate::deckcraft_cli()).arg("pages").arg(dir).arg(out).output().ok()?;
+    let took = started.elapsed();
+    let err = String::from_utf8_lossy(&o.stderr);
+    let line = err.lines().find(|l| l.to_ascii_lowercase().contains("maximum resident set size"))?;
+    let n: u64 = line.split(|c: char| !c.is_ascii_digit()).rfind(|s| !s.is_empty())?.parse().ok()?;
+    Some((o, n * unit, took))
+}
+
+/// Texts painted with `url(#g)`, the gradient defined after them, so that a lookup that walks
+/// the page walks all of it.
+fn url_texts(n: usize) -> String {
+    let mut body = String::new();
+    for i in 0..n {
+        body.push_str(&format!(r#"<text x="{}" y="{}" fill="url(#g)">t{i}</text>"#, i % 1200, 10 + (i / 1200) * 40));
+    }
+    body.push_str(r##"<defs><linearGradient id="g"><stop offset="0" stop-color="#FF0000"/></linearGradient></defs>"##);
+    svg(&body)
+}
+
+#[test]
+fn hostile_pages_finish_within_a_time_and_memory_budget() {
+    // The review's page (50,000 texts, 3.6 MB) took 32 s and 650 MB; it is now refused. The
+    // most texts a page may draw compile.
+    let cases = [("review", url_texts(50_000), false), ("bound", url_texts(deckcraft_svgdeck::MAX_SHAPES), true)];
+    for (name, page, compiles) in cases {
+        let dir = temp_dir(name);
+        std::fs::write(dir.join("p1.svg"), page).unwrap();
+        let out = dir.join("out.pptx");
+        let Some((o, peak, took)) = timed_pages(&dir, &out) else { return };
+        assert!(peak <= CEILING, "{name}: peaked at {} MB", peak >> 20);
+        assert!(took <= WALL, "{name}: took {took:?}");
+        assert_eq!(o.status.success(), compiles, "{name}: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(out.exists(), compiles, "{name}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_page_or_note_that_links_to_another_file_is_refused() {
+    let page = svg(r##"<rect width="10" height="10" fill="#000000"/>"##);
+    for linked in ["p1.svg", "p1.md"] {
+        let dir = temp_dir(&format!("link-{linked}"));
+        let secret = dir.join("elsewhere.txt");
+        std::fs::write(&secret, &page).unwrap();
+        if linked == "p1.md" {
+            std::fs::write(dir.join("p1.svg"), &page).unwrap();
+        }
+        std::os::unix::fs::symlink(&secret, dir.join(linked)).unwrap();
+        let out = dir.join("out.pptx");
+        let o = Command::new(crate::deckcraft_cli()).arg("pages").arg(&dir).arg(&out).output().unwrap();
+        assert_eq!(o.status.code(), Some(2), "{linked}: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(String::from_utf8_lossy(&o.stderr).contains(linked), "{}", String::from_utf8_lossy(&o.stderr));
+        assert!(!out.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// The render service runs a tool with its input as one file in the run's folder and no standard
+/// input, so the pages' JSON (the form `-` reads) can also be named as a `.json` file.
+#[test]
+fn the_pages_json_can_be_a_file_as_well_as_standard_input() {
+    let dir = temp_dir("json-file");
+    let json = serde_json::json!({ "pages": [{ "svg": svg(r##"<rect width="10" height="10" fill="#000000"/>"##), "notes": "Say this." }] });
+    let input = dir.join("in.json");
+    std::fs::write(&input, json.to_string()).unwrap();
+    let out = dir.join("out.pptx");
+    let o = Command::new(crate::deckcraft_cli()).arg("pages").arg(&input).arg(&out).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(std::fs::read(&out).unwrap().starts_with(b"PK"));
+    // A page that breaks the contract is still exit 2 with its words.
+    std::fs::write(&input, serde_json::json!({ "pages": [{ "svg": "<svg>" }] }).to_string()).unwrap();
+    let o = Command::new(crate::deckcraft_cli()).arg("pages").arg(&input).arg(dir.join("bad.pptx")).output().unwrap();
+    assert_eq!(o.status.code(), Some(2), "{}", String::from_utf8_lossy(&o.stderr));
+    let _ = std::fs::remove_dir_all(dir);
+}
