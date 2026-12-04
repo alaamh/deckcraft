@@ -48,6 +48,9 @@ pixel is three quarters of a point) and every page shares it. A page that cannot
 refused: nothing is written, the exit code is 2 and one line on standard error names the page and
 the reason, such as `page 3: the page uses <foreignObject>, which a slide cannot hold`. Prints OUT.
 
+Bounds: 300 pages, 4 MiB a page and 128 MiB in all; 20,000 elements and 5,000 shapes a page and
+150,000 elements in all. A page or note that is a link, a folder or a device is refused.
+
   deckcraft-cli pages pages/ deck.pptx",
     },
     Subcommand {

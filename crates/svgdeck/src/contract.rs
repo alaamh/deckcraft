@@ -2,8 +2,14 @@
 //! SVG parser (its text set aside and a marker left in its place, so text keeps its place in
 //! the drawing order and its transform).
 
+use std::collections::HashMap;
+
+use deckcraft_model::style::LineEnd;
+
 use crate::text::{self, TextItem};
-use crate::{MAX_PAGE_BYTES, PageError};
+use crate::{MAX_ELEMENTS, MAX_PAGE_BYTES, MAX_SHAPES, PageError};
+
+type Node<'a, 'i> = roxmltree::Node<'a, 'i>;
 
 /// Elements a slide cannot hold; a page using one is refused rather than drawn without it.
 const FORBIDDEN: &[&str] = &["script", "foreignObject", "iframe", "video", "audio", "canvas"];
@@ -36,14 +42,57 @@ pub(crate) struct Checked {
     /// The texts set aside, by marker number.
     pub texts: Vec<TextItem>,
     /// The arrowheads of drawings with `marker-start` or `marker-end`, by the drawing's id.
-    pub arrows: std::collections::HashMap<String, Arrows>,
+    pub arrows: HashMap<String, Arrows>,
+    /// The elements the page has.
+    pub elements: usize,
+}
+
+/// What a page's `url(#id)` references name, read in one walk of the page, so each reference
+/// is one lookup rather than a walk of its own (a walk each made a page of references cost
+/// time in the square of its size).
+#[derive(Default)]
+pub(crate) struct Refs<'a, 'i> {
+    /// The first `<stop>` of the first element with each id: the colour a text painted with
+    /// `url(#id)` takes.
+    stops: HashMap<&'a str, Node<'a, 'i>>,
+    /// The line end of the first element with each id, when that element is a `<marker>`.
+    ends: HashMap<&'a str, LineEnd>,
+}
+
+impl<'a, 'i> Refs<'a, 'i> {
+    /// Index the elements with ids, refusing an id the compiler keeps for its own markers.
+    fn of(elements: &[Node<'a, 'i>]) -> Result<Self, PageError> {
+        let mut first: HashMap<&'a str, Node<'a, 'i>> = HashMap::new();
+        for node in elements {
+            let Some(id) = node.attribute("id") else { continue };
+            if id.starts_with(TEXT_MARK) || id.starts_with(ARROW_MARK) {
+                return Err(PageError::ReservedId(id.chars().take(80).collect()));
+            }
+            first.entry(id).or_insert(*node);
+        }
+        let mut refs = Refs::default();
+        for (id, node) in first {
+            if let Some(stop) = node.children().find(|c| c.tag_name().name() == "stop") {
+                refs.stops.insert(id, stop);
+            }
+            if node.tag_name().name() == "marker" {
+                refs.ends.insert(id, line_end(node));
+            }
+        }
+        Ok(refs)
+    }
+
+    /// The first `<stop>` of the element `id` names.
+    pub(crate) fn stop(&self, id: &str) -> Option<Node<'a, 'i>> {
+        self.stops.get(id).copied()
+    }
 }
 
 /// The ends a drawing's markers give its outline (ECMA-376 Part 1, 20.1.8.38 and 20.1.8.57).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Arrows {
-    pub head: Option<deckcraft_model::style::LineEnd>,
-    pub tail: Option<deckcraft_model::style::LineEnd>,
+    pub head: Option<LineEnd>,
+    pub tail: Option<LineEnd>,
 }
 
 /// Prefix of the id given to a drawing with markers that has none.
@@ -93,7 +142,12 @@ pub(crate) fn check(svg: &str, first: &Canvas) -> Result<Checked, PageError> {
     if root.attribute("transform").is_some_and(|t| !t.trim().is_empty()) {
         return Err(PageError::RootTransform);
     }
+    let mut elements = Vec::new();
     for node in root.descendants().filter(roxmltree::Node::is_element) {
+        if elements.len() >= MAX_ELEMENTS {
+            return Err(PageError::TooManyElements(MAX_ELEMENTS));
+        }
+        elements.push(node);
         let name = node.tag_name().name();
         if FORBIDDEN.contains(&name) {
             return Err(PageError::Forbidden(name.to_string()));
@@ -102,8 +156,8 @@ pub(crate) fn check(svg: &str, first: &Canvas) -> Result<Checked, PageError> {
             check_image(node)?;
         }
     }
-    let (svg, texts, arrows) = rewrite(svg, &doc);
-    Ok(Checked { svg, texts, arrows })
+    let refs = Refs::of(&elements)?;
+    rewrite(svg, &elements, &refs)
 }
 
 fn href<'a>(node: roxmltree::Node<'a, '_>) -> Option<&'a str> {
@@ -120,26 +174,35 @@ fn check_image(node: roxmltree::Node<'_, '_>) -> Result<(), PageError> {
 
 /// The page with every outermost `<text>` replaced by a marker path carrying its transform, and
 /// an id on every drawing with markers that has none; the texts read out in marker order and
-/// the arrowheads by id.
-fn rewrite(svg: &str, doc: &roxmltree::Document<'_>) -> (String, Vec<TextItem>, std::collections::HashMap<String, Arrows>) {
+/// the arrowheads by id. A page with more texts and marked drawings than a page may draw is
+/// refused before they are read.
+fn rewrite(svg: &str, elements: &[Node<'_, '_>], refs: &Refs<'_, '_>) -> Result<Checked, PageError> {
     // (start, end, replacement), in document order.
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let mut texts = Vec::new();
-    let mut arrows = std::collections::HashMap::new();
-    for node in doc.root_element().descendants().filter(roxmltree::Node::is_element) {
+    let mut arrows = HashMap::new();
+    let mut seen = 0usize;
+    for &node in elements {
         let range = node.range();
         if edits.last().is_some_and(|e| range.start < e.1) {
             continue;
         }
+        let ends = arrow_ends(node, refs);
+        if node.tag_name().name() == "text" || ends.is_some() {
+            seen += 1;
+            if seen > MAX_SHAPES {
+                return Err(PageError::TooManyShapes(MAX_SHAPES));
+            }
+        }
         if node.tag_name().name() == "text" {
-            let mark = text::read(node, doc).map(|item| {
+            let mark = text::read(node, refs).map(|item| {
                 texts.push(item);
                 marker(texts.len() - 1, node)
             });
             edits.push((range.start, range.end, mark.unwrap_or_default()));
             continue;
         }
-        let Some(ends) = arrow_ends(node, doc) else { continue };
+        let Some(ends) = ends else { continue };
         let id = match node.attribute("id") {
             Some(id) => id.to_string(),
             None => {
@@ -161,28 +224,28 @@ fn rewrite(svg: &str, doc: &roxmltree::Document<'_>) -> (String, Vec<TextItem>, 
         at = end;
     }
     out.push_str(svg.get(at..).unwrap_or_default());
-    (out, texts, arrows)
+    Ok(Checked { svg: out, texts, arrows, elements: elements.len() })
 }
 
-/// The `<marker>` a property names, by `url(#id)`.
-fn marker_of<'a, 'i>(node: roxmltree::Node<'a, 'i>, doc: &'a roxmltree::Document<'i>, name: &str) -> Option<roxmltree::Node<'a, 'i>> {
+/// The line end of the `<marker>` a property names, by `url(#id)`.
+fn marker_of(node: Node<'_, '_>, refs: &Refs<'_, '_>, name: &str) -> Option<LineEnd> {
     let v = text::own(node, name)?;
     let id = v.strip_prefix("url(")?.split(')').next()?.trim().trim_matches(['"', '\'']).strip_prefix('#')?;
-    doc.descendants().find(|n| n.tag_name().name() == "marker" && n.attribute("id") == Some(id))
+    refs.ends.get(id).cloned()
 }
 
-fn arrow_ends(node: roxmltree::Node<'_, '_>, doc: &roxmltree::Document<'_>) -> Option<Arrows> {
+fn arrow_ends(node: Node<'_, '_>, refs: &Refs<'_, '_>) -> Option<Arrows> {
     if !matches!(node.tag_name().name(), "line" | "path" | "polyline") {
         return None;
     }
-    let head = marker_of(node, doc, "marker-start").map(line_end);
-    let tail = marker_of(node, doc, "marker-end").map(line_end);
+    let head = marker_of(node, refs, "marker-start");
+    let tail = marker_of(node, refs, "marker-end");
     (head.is_some() || tail.is_some()).then_some(Arrows { head, tail })
 }
 
 /// The DrawingML end that looks most like a marker's drawing, sized by the marker's width in
 /// outline widths.
-fn line_end(marker: roxmltree::Node<'_, '_>) -> deckcraft_model::style::LineEnd {
+fn line_end(marker: Node<'_, '_>) -> LineEnd {
     let shape =
         marker.descendants().find(|n| matches!(n.tag_name().name(), "path" | "polygon" | "polyline" | "circle" | "ellipse" | "rect" | "line"));
     let filled = shape.is_some_and(|s| text::own(s, "fill") != Some("none"));
@@ -201,7 +264,7 @@ fn line_end(marker: roxmltree::Node<'_, '_>) -> deckcraft_model::style::LineEnd 
     } else {
         "lg"
     };
-    deckcraft_model::style::LineEnd { kind: kind.into(), w: size.into(), len: size.into() }
+    LineEnd { kind: kind.into(), w: size.into(), len: size.into() }
 }
 
 /// A path the parser keeps (it is painted, faintly) whose transform is the text's own.
