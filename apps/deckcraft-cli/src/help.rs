@@ -35,6 +35,22 @@ slide. Prints each image's path and size.
   deckcraft-cli render deck.deckcraft --slide 2 slide-3.png",
     },
     Subcommand {
+        name: "pages",
+        usage: "pages (DIR | -) OUT.pptx",
+        summary: "make a presentation from drawn pages, one SVG page per slide",
+        details: "Compiles one SVG page per slide into OUT.pptx: shapes, text boxes and pictures that stay editable.
+DIR holds the pages as .svg files, taken in the order of their names; a page's speaker notes are the
+.md or .txt file of the same name beside it. With -, the pages come as JSON on standard input:
+{\"pages\": [{\"svg\": \"<svg ...>\", \"notes\": \"...\"}]}.
+
+Every page needs a viewBox on its root <svg>; the first page's viewBox is the slide size (one SVG
+pixel is three quarters of a point) and every page shares it. A page that cannot be compiled is
+refused: nothing is written, the exit code is 2 and one line on standard error names the page and
+the reason, such as `page 3: the page uses <foreignObject>, which a slide cannot hold`. Prints OUT.
+
+  deckcraft-cli pages pages/ deck.pptx",
+    },
+    Subcommand {
         name: "render-transition",
         usage: "render-transition FILE --slide N --t T[,T...] [--width PX] OUT.png",
         summary: "draw frames of the transition into a slide as PNG images",

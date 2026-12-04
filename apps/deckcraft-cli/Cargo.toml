@@ -17,6 +17,8 @@ path = "src/main.rs"
 craft = { workspace = true, features = ["automation", "font-catalog"] }
 deckcraft-engine = { workspace = true }
 deckcraft-mcp = { workspace = true }
+deckcraft-pptx = { workspace = true }
+deckcraft-svgdeck = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
