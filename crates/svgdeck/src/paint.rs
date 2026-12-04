@@ -96,3 +96,58 @@ pub(crate) fn line(stroke: Option<&usvg::Stroke>, alpha: f64, scale: f64, ts: Af
         ..Default::default()
     }
 }
+
+/// The shadow or glow of a group's filter (SVG 1.1 section 15: `feDropShadow`, or a blur, an
+/// offset and a flood merged under the drawing), its lengths scaled by `scale`. An offset makes
+/// an outer shadow, none a glow; any other filter has no DrawingML counterpart and is left out.
+pub(crate) fn effects(filters: &[std::sync::Arc<usvg::filter::Filter>], scale: f64) -> Option<deckcraft_model::style::Effects> {
+    use usvg::filter::Kind;
+    let filter = filters.first()?;
+    let (mut blur, mut offset, mut flood) = (None, (0.0, 0.0), None);
+    for p in filter.primitives() {
+        match p.kind() {
+            Kind::DropShadow(d) => {
+                blur = Some(f64::from(d.std_dev_x().get()));
+                offset = (f64::from(d.dx()), f64::from(d.dy()));
+                flood = Some((d.color(), f64::from(d.opacity().get())));
+            }
+            Kind::GaussianBlur(b) => blur = Some(f64::from(b.std_dev_x().get())),
+            Kind::Offset(o) => offset = (f64::from(o.dx()), f64::from(o.dy())),
+            Kind::Flood(f) => flood = Some((f.color(), f64::from(f.opacity().get()))),
+            Kind::Composite(_) | Kind::Merge(_) => {}
+            _ => return None,
+        }
+    }
+    let sigma = blur? * scale;
+    let (c, alpha) = flood.unwrap_or((usvg::Color::black(), 1.0));
+    let (dx, dy) = (offset.0 * scale, offset.1 * scale);
+    let dist = dx.hypot(dy);
+    let mut fx = deckcraft_model::style::Effects::default();
+    if dist < 0.01 {
+        fx.glow = Some(deckcraft_model::style::Glow { color: color(c, alpha), radius: round2(sigma) });
+    } else {
+        let mut dir = dy.atan2(dx).to_degrees();
+        if dir < 0.0 {
+            dir += 360.0;
+        }
+        // A DrawingML shadow reads darker than the same SVG blur: three quarters of the opacity.
+        fx.outer_shadow = Some(deckcraft_model::style::Shadow {
+            color: color(c, alpha * 0.75),
+            blur: round2(2.0 * sigma),
+            dist: round2(dist),
+            dir: round2(dir),
+            inner: false,
+            sx: 1.0,
+            sy: 1.0,
+            kx: 0.0,
+            ky: 0.0,
+            align: "ctr".into(),
+            rotate_with_shape: false,
+        });
+    }
+    Some(fx)
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}

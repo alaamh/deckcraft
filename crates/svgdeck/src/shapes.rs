@@ -189,6 +189,14 @@ pub(crate) fn preset(prim: &Prim, parts: &Parts) -> Geom {
     }
 }
 
+/// A single straight segment as the `line` preset, its direction kept by flips.
+pub(crate) fn straight(path: &BezPath, ts: Affine) -> Option<(Xfrm, Geom)> {
+    let [kurbo::PathEl::MoveTo(a), kurbo::PathEl::LineTo(b)] = path.elements() else { return None };
+    let (a, b) = (ts * *a, ts * *b);
+    let x = Xfrm { x: a.x.min(b.x), y: a.y.min(b.y), w: (b.x - a.x).abs(), h: (b.y - a.y).abs(), rot: 0.0, flip_h: b.x < a.x, flip_v: b.y < a.y };
+    (x.w > 0.0 || x.h > 0.0).then(|| (x, Geom::preset("line")))
+}
+
 /// A freeform: the path drawn with `ts`, framed by its bounds. Lines with no width or height
 /// get one point of it so the frame is never empty.
 pub(crate) fn freeform(path: &BezPath, ts: Affine, filled: bool, stroked: bool) -> Option<(Xfrm, Geom)> {
