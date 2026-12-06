@@ -50,8 +50,10 @@ deckcraft-media = { path = "crates/media" }
 # foundation
 kurbo = { version = "0.13", features = ["serde"] }
 roxmltree = "0.21"
-# The SVG value parsers usvg reads with, so svgdeck reads an href or a path exactly as it does.
+# The SVG value and style sheet parsers usvg reads with, so svgdeck reads an href, a path or a
+# style sheet exactly as it does.
 svgtypes = "0.16"
+simplecss = "0.2"
 thiserror = "2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

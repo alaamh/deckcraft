@@ -2719,6 +2719,7 @@ dependencies = [
  "deckcraft-text",
  "kurbo",
  "roxmltree",
+ "simplecss",
  "svgtypes",
  "thiserror 2.0.21",
 ]

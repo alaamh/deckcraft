@@ -518,3 +518,32 @@ fn marker_content_counts_once_for_each_vertex_it_is_drawn_at() {
     ));
     assert_eq!(shapes(&arrow).len(), 1);
 }
+
+/// The parser never draws a marker inside itself, so an arrowhead set by a style sheet class or
+/// by a group around the arrows compiles, one arrowhead each (review RV1331-4); a loop between
+/// two markers named by their content is still refused.
+#[test]
+fn an_arrowhead_set_by_a_style_sheet_or_a_group_is_not_counted_inside_itself() {
+    let head = r##"<marker id="ah" markerWidth="4" markerHeight="4"><path d="M0 0L4 2L0 4Z" fill="#000000"/></marker>"##;
+    let css = one(&format!(
+        r##"<style>.flow {{ marker-end: url(#ah) }}</style><defs>{head}</defs><line class="flow" x1="0" y1="10" x2="200" y2="10" stroke="#000000"/><line class="flow" x1="0" y1="50" x2="200" y2="50" stroke="#000000"/>"##
+    ));
+    // Each line and, after it, its arrowhead (a style sheet's markers are drawn, not made line ends).
+    assert_eq!(shapes(&css).len(), 4);
+    let group = one(&format!(
+        r##"<g marker-end="url(#ah)"><defs>{head}</defs><line x1="0" y1="10" x2="200" y2="10" stroke="#000000"/><line x1="0" y1="50" x2="200" y2="50" stroke="#000000"/></g>"##
+    ));
+    // One group holding the lines and their arrowheads.
+    assert_eq!(shapes(&group).len(), 1);
+    // Two style sheet markers, each on the other's class: not a loop the parser draws.
+    let two = one(
+        r##"<style>.a { marker-end: url(#ma) } .b { marker-start: url(#mb) } path { marker-mid: url(#ma) }</style><defs><marker id="ma"><path d="M0 0L4 2L0 4Z"/></marker><marker id="mb"><circle r="2"/></marker></defs><line class="a b" x1="0" y1="10" x2="200" y2="10" stroke="#000000"/>"##,
+    );
+    // The line and its two ends' markers.
+    assert_eq!(shapes(&two).len(), 2);
+    // Markers whose content names each other: refused.
+    let looped = page(
+        r##"<defs><marker id="a"><path d="M0 0 L1 1 L2 0" marker-mid="url(#b)"/></marker><marker id="b"><path d="M0 0 L1 1 L2 0" marker-mid="url(#a)"/></marker></defs><path d="M0 0 L5 5 L9 0" stroke="#000000" marker-mid="url(#a)"/>"##,
+    );
+    assert!(matches!(refused(&[&looped]), Error::Page { page: 1, reason: PageError::CopiesItself(_) }));
+}
