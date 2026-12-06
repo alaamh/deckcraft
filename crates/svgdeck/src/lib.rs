@@ -93,6 +93,9 @@ pub enum PageError {
     TooManyShapes(usize),
     #[error("the page uses the id {0}, whose prefix the compiler keeps for itself")]
     ReservedId(String),
+    /// A `<use>` that copies, through others, the element holding it; named by the id it uses.
+    #[error("a <use> of #{0} copies itself")]
+    UseCycle(String),
     #[error("the page draws nothing")]
     Empty,
 }

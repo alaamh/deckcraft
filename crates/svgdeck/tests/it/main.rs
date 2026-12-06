@@ -397,8 +397,9 @@ fn a_page_of_url_paints_at_every_bound_compiles_in_linear_time() {
     let Ok(p) = p else { panic!("compile: {:?}", p.err()) };
     assert_eq!(texts(&p).len(), 3);
     assert_eq!(shapes(&p).len(), 1003);
-    // One id lookup each: half a second in a test build. A walk of the page each took sixteen.
-    assert!(took < std::time::Duration::from_secs(3), "took {took:?}");
+    // One id lookup each: half a second in a test build, one and a half on a loaded machine. A
+    // walk of the page each took sixteen (review RV1206A2-22: a 3 s bound sat too near).
+    assert!(took < std::time::Duration::from_secs(5), "took {took:?}");
 }
 
 #[test]
@@ -428,4 +429,38 @@ fn a_page_using_an_id_reserved_for_the_compiler_is_refused() {
         let svg = page(&format!(r##"<text x="1" y="10">Hi</text><path id="{id}" d="M0 0L9 0L9 9Z" fill="#000000"/>"##));
         assert_eq!(refused(&[&svg]), Error::Page { page: 1, reason: PageError::ReservedId(id.into()) });
     }
+}
+
+/// The parser copies what each `<use>` names before the page is drawn, so the bounds count every
+/// copy (review RV1206A2-22: a 260 KB page of one group used 190 times cost 610 MB).
+#[test]
+fn each_copy_a_use_makes_counts_against_the_element_and_shape_bounds() {
+    let max = deckcraft_svgdeck::MAX_ELEMENTS;
+    // 401 elements copied 50 times: within the bound as written, past it as drawn.
+    let groups =
+        page(&format!(r##"<defs><g id="a">{}</g></defs>{}<rect width="9" height="9"/>"##, "<g/>".repeat(400), r##"<use href="#a"/>"##.repeat(50)));
+    assert_eq!(refused(&[&groups]), Error::Page { page: 1, reason: PageError::TooManyElements(max) });
+    // A use of a use: 3 copied 3,000 times, 3,000 more, and the uses themselves.
+    let nested = page(&format!(
+        r##"<defs><g id="a"><g/><g/></g><g id="b">{}</g></defs><use xlink:href="#b" xmlns:xlink="http://www.w3.org/1999/xlink"/><use href="#b"/><use href="#b"/><rect width="9" height="9"/>"##,
+        r##"<use href="#a"/>"##.repeat(3_000)
+    ));
+    assert_eq!(refused(&[&nested]), Error::Page { page: 1, reason: PageError::TooManyElements(max) });
+    // 100 texts copied 60 times: past the shape bound before the page is parsed for drawing.
+    let texts =
+        page(&format!(r##"<defs><g id="t">{}</g></defs>{}"##, r#"<text x="1" y="9">t</text>"#.repeat(100), r##"<use href="#t"/>"##.repeat(60)));
+    assert_eq!(refused(&[&texts]), Error::Page { page: 1, reason: PageError::TooManyShapes(deckcraft_svgdeck::MAX_SHAPES) });
+    // A use that copies itself, through others.
+    let cycle = page(r##"<g id="a"><use href="#b"/></g><g id="b"><use href="#c"/></g><g id="c"><use href="#a"/></g><rect width="9" height="9"/>"##);
+    assert_eq!(refused(&[&cycle]), Error::Page { page: 1, reason: PageError::UseCycle("a".into()) });
+    // Copies within the bounds still draw, one shape each.
+    let fine = one(
+        r##"<defs><rect id="r" width="10" height="10" fill="#FF0000"/></defs><use href="#r" x="20"/><use href="#r" x="40"/><use href="#r" x="60"/>"##,
+    );
+    assert_eq!(shapes(&fine).len(), 3);
+    // And the deck counts the copies: pages each within the bound as written, past the deck's.
+    let copied =
+        page(&format!(r##"<defs><g id="a">{}</g></defs>{}<rect width="9" height="9"/>"##, "<g/>".repeat(999), r##"<use href="#a"/>"##.repeat(18)));
+    let over = deckcraft_svgdeck::MAX_DECK_ELEMENTS / 19_000 + 1;
+    assert_eq!(refused(&vec![copied.as_str(); over]), Error::TooManyElements { page: over });
 }

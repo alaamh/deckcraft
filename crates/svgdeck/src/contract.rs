@@ -43,7 +43,7 @@ pub(crate) struct Checked {
     pub texts: Vec<TextItem>,
     /// The arrowheads of drawings with `marker-start` or `marker-end`, by the drawing's id.
     pub arrows: HashMap<String, Arrows>,
-    /// The elements the page has.
+    /// The elements the page has once each `<use>` is copied out, as the parser draws it.
     pub elements: usize,
 }
 
@@ -157,7 +157,90 @@ pub(crate) fn check(svg: &str, first: &Canvas) -> Result<Checked, PageError> {
         }
     }
     let refs = Refs::of(&elements)?;
-    rewrite(svg, &elements, &refs)
+    let copied = as_drawn(&elements, &refs)?;
+    let mut checked = rewrite(svg, &elements, &refs)?;
+    checked.elements = copied;
+    Ok(checked)
+}
+
+/// The `href` a `<use>` follows: the plain attribute before `xlink:href`, as the parser reads it.
+fn use_href<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+    let plain = node.attributes().find(|a| a.name() == "href" && a.namespace().is_none());
+    plain.or_else(|| node.attributes().find(|a| a.name() == "href" && a.namespace() == Some("http://www.w3.org/1999/xlink"))).map(|a| a.value())
+}
+
+/// The elements and shapes (texts and marked drawings) the page has once the parser has copied
+/// out what each `<use>` names, counted without copying anything: each element's count is its
+/// own, its children's and, for a `<use>`, its target's, every element visited once. A page past
+/// either bound is refused before it is parsed for drawing (review RV1206A2-22: a 260 KB page of
+/// one group used 190 times cost 610 MB there), and so is a `<use>` that copies itself.
+fn as_drawn(elements: &[Node<'_, '_>], refs: &Refs<'_, '_>) -> Result<usize, PageError> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        New,
+        Open,
+        Done,
+    }
+    let index: HashMap<roxmltree::NodeId, usize> = elements.iter().enumerate().map(|(i, n)| (n.id(), i)).collect();
+    // The first element with each id, as the parser resolves a `<use>`.
+    let mut ids: HashMap<&str, usize> = HashMap::new();
+    for (i, node) in elements.iter().enumerate() {
+        if let Some(id) = node.attribute("id") {
+            ids.entry(id).or_insert(i);
+        }
+    }
+    let target = |node: &Node<'_, '_>| -> Option<usize> {
+        if node.tag_name().name() != "use" {
+            return None;
+        }
+        let id = use_href(*node)?.trim().strip_prefix('#')?;
+        ids.get(id).copied()
+    };
+    let mut state = vec![State::New; elements.len()];
+    // (elements, shapes) of each element with what it holds and copies.
+    let mut count = vec![(0usize, 0usize); elements.len()];
+    // (element, its children and target already counted)
+    let mut stack: Vec<(usize, bool)> = elements.first().map(|_| (0, false)).into_iter().collect();
+    while let Some((i, after)) = stack.pop() {
+        let Some(&node) = elements.get(i) else { continue };
+        let holds = node.children().filter_map(|c| index.get(&c.id()).copied());
+        if after {
+            let own = usize::from(node.tag_name().name() == "text" || arrow_ends(node, refs).is_some());
+            let (mut e, mut s) = (1usize, own);
+            for j in holds.chain(target(&node)) {
+                let (ce, cs) = count.get(j).copied().unwrap_or_default();
+                e = e.saturating_add(ce);
+                s = s.saturating_add(cs);
+            }
+            if let (Some(c), Some(st)) = (count.get_mut(i), state.get_mut(i)) {
+                *c = (e, s);
+                *st = State::Done;
+            }
+            continue;
+        }
+        match state.get(i) {
+            Some(State::New) => {}
+            Some(State::Open) => {
+                let id = node.attribute("id").unwrap_or_default();
+                return Err(PageError::UseCycle(id.chars().take(80).collect()));
+            }
+            _ => continue,
+        }
+        if let Some(st) = state.get_mut(i) {
+            *st = State::Open;
+        }
+        stack.push((i, true));
+        let next: Vec<usize> = holds.chain(target(&node)).collect();
+        stack.extend(next.into_iter().rev().map(|j| (j, false)));
+    }
+    let (copied, shapes) = count.first().copied().unwrap_or_default();
+    if copied > MAX_ELEMENTS {
+        return Err(PageError::TooManyElements(MAX_ELEMENTS));
+    }
+    if shapes > MAX_SHAPES {
+        return Err(PageError::TooManyShapes(MAX_SHAPES));
+    }
+    Ok(copied)
 }
 
 fn href<'a>(node: roxmltree::Node<'a, '_>) -> Option<&'a str> {

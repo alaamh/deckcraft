@@ -1,5 +1,6 @@
 //! `deckcraft-cli pages`: hostile drawn pages finish within a time and a memory budget, and a
-//! page or note that is a link to another file is refused (review RV1206A-R-15, RV1206A-R-39).
+//! page or note that is a link to another file is refused (review RV1206A-R-15, RV1206A-R-39,
+//! RV1206A2-22).
 //!
 //! The peak is read with the system's `time` (`-l` on macOS, `-v` with GNU time); where neither
 //! is there, the budget test has nothing to measure with and returns.
@@ -48,11 +49,27 @@ fn url_texts(n: usize) -> String {
     svg(&body)
 }
 
+/// One group of `n` texts painted with `url(#g)`, drawn `uses` times by `<use>`: small as
+/// written, large once the parser has copied it.
+fn used_texts(n: usize, uses: usize) -> String {
+    let mut body = String::from(r##"<defs><linearGradient id="g"><stop offset="0" stop-color="#FF0000"/></linearGradient><g id="u">"##);
+    for i in 0..n {
+        body.push_str(&format!(r#"<text x="{}" y="{}" fill="url(#g)">t{i}</text>"#, i % 1200, 10 + (i / 1200) * 40));
+    }
+    body.push_str("</g></defs>");
+    for i in 0..uses {
+        body.push_str(&format!(r##"<use href="#u" x="{i}"/>"##));
+    }
+    svg(&body)
+}
+
 #[test]
 fn hostile_pages_finish_within_a_time_and_memory_budget() {
     // The review's page (50,000 texts, 3.6 MB) took 32 s and 650 MB; it is now refused. The
-    // most texts a page may draw compile.
-    let cases = [("review", url_texts(50_000), false), ("bound", url_texts(deckcraft_svgdeck::MAX_SHAPES), true)];
+    // most texts a page may draw compile. One group of 4,990 texts used 190 times (260 KB)
+    // took 610 MB before the parser's copies were counted (RV1206A2-22); it is refused too.
+    let cases =
+        [("review", url_texts(50_000), false), ("bound", url_texts(deckcraft_svgdeck::MAX_SHAPES), true), ("uses", used_texts(4_990, 190), false)];
     for (name, page, compiles) in cases {
         let dir = temp_dir(name);
         std::fs::write(dir.join("p1.svg"), page).unwrap();
