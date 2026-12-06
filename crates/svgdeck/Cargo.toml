@@ -17,6 +17,7 @@ deckcraft-color = { workspace = true }
 deckcraft-text = { workspace = true }
 kurbo = { workspace = true }
 roxmltree = { workspace = true }
+svgtypes = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]

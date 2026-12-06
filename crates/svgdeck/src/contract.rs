@@ -163,17 +163,122 @@ pub(crate) fn check(svg: &str, first: &Canvas) -> Result<Checked, PageError> {
     Ok(checked)
 }
 
-/// The `href` a `<use>` follows: the plain attribute before `xlink:href`, as the parser reads it.
-fn use_href<'a>(node: Node<'a, '_>) -> Option<&'a str> {
+/// The id a `<use>` copies: its plain `href` before `xlink:href`, read as the parser reads it
+/// (an IRI by `svgtypes`, so an id ending in a tab or a no-break space is kept whole).
+fn use_target<'a>(node: Node<'a, '_>) -> Option<&'a str> {
     let plain = node.attributes().find(|a| a.name() == "href" && a.namespace().is_none());
-    plain.or_else(|| node.attributes().find(|a| a.name() == "href" && a.namespace() == Some("http://www.w3.org/1999/xlink"))).map(|a| a.value())
+    let link = plain.or_else(|| node.attributes().find(|a| a.name() == "href" && a.namespace() == Some("http://www.w3.org/1999/xlink")))?;
+    svgtypes::IRI::from_str(link.value()).ok().map(|iri| iri.0)
+}
+
+/// The drawings the parser may put markers on.
+const MARKABLE: &[&str] = &["path", "line", "polyline", "polygon", "rect", "circle", "ellipse"];
+
+/// Which markers a page may give its drawings, from every place a marker property can be set:
+/// the `marker` shorthand, `marker-start`, `marker-mid` and `marker-end`, as attributes, in
+/// `style` attributes or in a style sheet.
+#[derive(Clone, Copy, Default)]
+struct Kinds {
+    start: bool,
+    mid: bool,
+    end: bool,
+}
+
+impl Kinds {
+    fn any(self) -> bool {
+        self.start || self.mid || self.end
+    }
+    fn add(&mut self, other: Kinds) {
+        self.start |= other.start;
+        self.mid |= other.mid;
+        self.end |= other.end;
+    }
+    /// The kinds a property name sets.
+    fn of_name(name: &str) -> Kinds {
+        match name {
+            "marker" => Kinds { start: true, mid: true, end: true },
+            "marker-start" => Kinds { start: true, ..Kinds::default() },
+            "marker-mid" => Kinds { mid: true, ..Kinds::default() },
+            "marker-end" => Kinds { end: true, ..Kinds::default() },
+            _ => Kinds::default(),
+        }
+    }
+    /// The kinds style text may set: each `marker` in it, read with what follows; anything but
+    /// `-start`, `-mid` or `-end` is taken as the shorthand.
+    fn of_style(css: &str) -> Kinds {
+        let css = css.to_ascii_lowercase();
+        let mut kinds = Kinds::default();
+        for (at, _) in css.match_indices("marker") {
+            let rest = css.get(at + "marker".len()..).unwrap_or_default();
+            let name = ["marker-start", "marker-mid", "marker-end"].into_iter().find(|k| rest.starts_with(&k["marker".len()..])).unwrap_or("marker");
+            kinds.add(Kinds::of_name(name));
+        }
+        kinds
+    }
+    /// The kinds an element sets on itself and what it holds.
+    fn of_element(node: Node<'_, '_>) -> Kinds {
+        let mut kinds = Kinds::default();
+        for a in node.attributes() {
+            if a.name() == "style" {
+                kinds.add(Kinds::of_style(a.value()));
+            } else {
+                kinds.add(Kinds::of_name(a.name()));
+            }
+        }
+        kinds
+    }
+}
+
+/// The marker values an element sets for start, middle and end over those it inherits: the
+/// `marker` shorthand, then the three properties, as attributes and then in its `style`.
+fn set_markers<'a>(node: Node<'a, '_>, given: &mut [Option<&'a str>; 3]) {
+    let mut set = |name: &str, value: &'a str| {
+        let value = value.trim();
+        match name.trim().to_ascii_lowercase().as_str() {
+            "marker" => *given = [Some(value); 3],
+            "marker-start" => given[0] = Some(value),
+            "marker-mid" => given[1] = Some(value),
+            "marker-end" => given[2] = Some(value),
+            _ => {}
+        }
+    };
+    for a in node.attributes() {
+        set(a.name(), a.value());
+    }
+    if let Some(style) = node.attribute("style") {
+        for decl in style.split(';') {
+            if let Some((name, value)) = decl.split_once(':') {
+                set(name, value.trim_end_matches("!important").trim_end().trim_end_matches('!'));
+            }
+        }
+    }
+}
+
+/// The most vertices a drawing's outline can have once the parser has made it a path: each path
+/// segment one (an arc up to four curves), each point of a polyline or polygon one and its close
+/// one, a rounded rectangle, circle or ellipse at most twenty.
+fn vertices(node: Node<'_, '_>) -> usize {
+    match node.tag_name().name() {
+        "path" => svgtypes::PathParser::from(node.attribute("d").unwrap_or_default())
+            .map_while(Result::ok)
+            .map(|seg| if matches!(seg, svgtypes::PathSegment::EllipticalArc { .. }) { 4 } else { 1 })
+            .fold(0usize, usize::saturating_add),
+        "polyline" | "polygon" => svgtypes::PointsParser::from(node.attribute("points").unwrap_or_default()).count().saturating_add(1),
+        "line" => 2,
+        _ => 20,
+    }
 }
 
 /// The elements and shapes (texts and marked drawings) the page has once the parser has copied
-/// out what each `<use>` names, counted without copying anything: each element's count is its
-/// own, its children's and, for a `<use>`, its target's, every element visited once. A page past
-/// either bound is refused before it is parsed for drawing (review RV1206A2-22: a 260 KB page of
-/// one group used 190 times cost 610 MB there), and so is a `<use>` that copies itself.
+/// out what each `<use>` names and drawn each marker at the vertices it lands on, counted without
+/// copying anything: each element's count is its own, its children's, for a `<use>` its
+/// target's, and for a drawing that may have markers the largest marker's content times the
+/// times it is drawn (once at the start, once at the end, once at each vertex between), every
+/// element visited once. A drawing may have markers when the page sets a marker property where
+/// the drawing can inherit it: on itself or an element holding it, in a style sheet, or (for a
+/// drawing a `<use>` copies) anywhere. A page past either bound is refused before it is parsed
+/// for drawing (review RV1206A2-22, RV1331-1, RV1331-2: 610 MB and 8.4 GB there), and so is an
+/// element copied into itself, by a `<use>` or a marker.
 fn as_drawn(elements: &[Node<'_, '_>], refs: &Refs<'_, '_>) -> Result<usize, PageError> {
     #[derive(Clone, Copy, PartialEq)]
     enum State {
@@ -181,7 +286,10 @@ fn as_drawn(elements: &[Node<'_, '_>], refs: &Refs<'_, '_>) -> Result<usize, Pag
         Open,
         Done,
     }
-    let index: HashMap<roxmltree::NodeId, usize> = elements.iter().enumerate().map(|(i, n)| (n.id(), i)).collect();
+    let n = elements.len();
+    // The one node past the elements stands for "a marker": the largest of them.
+    let any_marker = n;
+    let index: HashMap<roxmltree::NodeId, usize> = elements.iter().enumerate().map(|(i, e)| (e.id(), i)).collect();
     // The first element with each id, as the parser resolves a `<use>`.
     let mut ids: HashMap<&str, usize> = HashMap::new();
     for (i, node) in elements.iter().enumerate() {
@@ -189,31 +297,98 @@ fn as_drawn(elements: &[Node<'_, '_>], refs: &Refs<'_, '_>) -> Result<usize, Pag
             ids.entry(id).or_insert(i);
         }
     }
-    let target = |node: &Node<'_, '_>| -> Option<usize> {
+    let target = |node: Node<'_, '_>| -> Option<usize> {
         if node.tag_name().name() != "use" {
             return None;
         }
-        let id = use_href(*node)?.trim().strip_prefix('#')?;
-        ids.get(id).copied()
+        ids.get(use_target(node)?).copied()
     };
-    let mut state = vec![State::New; elements.len()];
-    // (elements, shapes) of each element with what it holds and copies.
-    let mut count = vec![(0usize, 0usize); elements.len()];
-    // (element, its children and target already counted)
+    let markers: Vec<usize> = elements.iter().enumerate().filter(|(_, e)| e.tag_name().name() == "marker").map(|(i, _)| i).collect();
+    // The markers each drawing draws and how many times, worked out in document order, so an
+    // element's parent is read before it. Where the page's own attributes decide it, the markers
+    // they name; where a style sheet or a `<use>` may, any marker, at its largest.
+    let mut marks: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    if !markers.is_empty() {
+        let mut by_id: HashMap<&str, Vec<usize>> = HashMap::new();
+        for &m in &markers {
+            if let Some(id) = elements.get(m).and_then(|e| e.attribute("id")) {
+                by_id.entry(id).or_default().push(m);
+            }
+        }
+        let mut kinds = Kinds::default();
+        let mut sheet = false;
+        let mut copied = vec![false; n];
+        for node in elements {
+            if node.tag_name().name() == "style" {
+                let css = Kinds::of_style(&node.descendants().filter_map(|t| t.text()).collect::<String>());
+                sheet |= css.any();
+                kinds.add(css);
+            }
+            kinds.add(Kinds::of_element(*node));
+            if let Some(c) = target(*node).and_then(|j| copied.get_mut(j)) {
+                *c = true;
+            }
+        }
+        if kinds.any() {
+            // The marker each element gives start, middle and end, its own or inherited.
+            let mut given: Vec<[Option<&str>; 3]> = vec![[None; 3]; n];
+            let mut in_copy = vec![false; n];
+            for (i, node) in elements.iter().enumerate() {
+                let parent = node.parent_element().and_then(|p| index.get(&p.id()).copied());
+                let mut mine = parent.and_then(|p| given.get(p).copied()).unwrap_or([None; 3]);
+                set_markers(*node, &mut mine);
+                let cp = copied.get(i).copied().unwrap_or(false) || parent.and_then(|p| in_copy.get(p).copied()).unwrap_or(false);
+                if let (Some(g), Some(c)) = (given.get_mut(i), in_copy.get_mut(i)) {
+                    *g = mine;
+                    *c = cp;
+                }
+                if !MARKABLE.contains(&node.tag_name().name()) {
+                    continue;
+                }
+                let mid = vertices(*node);
+                let Some(list) = marks.get_mut(i) else { continue };
+                if cp || sheet {
+                    let times = usize::from(kinds.start) + usize::from(kinds.end) + if kinds.mid { mid } else { 0 };
+                    list.push((any_marker, times));
+                    continue;
+                }
+                for (value, times) in mine.into_iter().zip([1, mid, 1]) {
+                    let Some(id) = value.and_then(|v| svgtypes::FuncIRI::from_str(v).ok()).map(|f| f.0) else { continue };
+                    list.extend(by_id.get(id).into_iter().flatten().map(|&m| (m, times)));
+                }
+            }
+        }
+    }
+    // What each node copies or holds, and how many times.
+    let edges = |i: usize| -> Vec<(usize, usize)> {
+        if i == any_marker {
+            return markers.iter().map(|&m| (m, 1)).collect();
+        }
+        let Some(&node) = elements.get(i) else { return Vec::new() };
+        let mut out: Vec<(usize, usize)> = node.children().filter_map(|c| index.get(&c.id()).map(|&j| (j, 1))).collect();
+        out.extend(target(node).map(|j| (j, 1)));
+        out.extend(marks.get(i).into_iter().flatten().copied());
+        out
+    };
+    let mut state = vec![State::New; n + 1];
+    // (elements, shapes) of each node with what it holds and copies.
+    let mut count = vec![(0usize, 0usize); n + 1];
+    // (node, its edges already counted)
     let mut stack: Vec<(usize, bool)> = elements.first().map(|_| (0, false)).into_iter().collect();
     while let Some((i, after)) = stack.pop() {
-        let Some(&node) = elements.get(i) else { continue };
-        let holds = node.children().filter_map(|c| index.get(&c.id()).copied());
         if after {
-            let own = usize::from(node.tag_name().name() == "text" || arrow_ends(node, refs).is_some());
-            let (mut e, mut s) = (1usize, own);
-            for j in holds.chain(target(&node)) {
-                let (ce, cs) = count.get(j).copied().unwrap_or_default();
-                e = e.saturating_add(ce);
-                s = s.saturating_add(cs);
-            }
+            let total = if i == any_marker {
+                edges(i).into_iter().filter_map(|(j, _)| count.get(j).copied()).fold((0, 0), |a, c| (a.0.max(c.0), a.1.max(c.1)))
+            } else {
+                let Some(&node) = elements.get(i) else { continue };
+                let own = usize::from(node.tag_name().name() == "text" || arrow_ends(node, refs).is_some());
+                edges(i).into_iter().fold((1usize, own), |(e, s), (j, times)| {
+                    let (ce, cs) = count.get(j).copied().unwrap_or_default();
+                    (e.saturating_add(ce.saturating_mul(times)), s.saturating_add(cs.saturating_mul(times)))
+                })
+            };
             if let (Some(c), Some(st)) = (count.get_mut(i), state.get_mut(i)) {
-                *c = (e, s);
+                *c = total;
                 *st = State::Done;
             }
             continue;
@@ -221,8 +396,11 @@ fn as_drawn(elements: &[Node<'_, '_>], refs: &Refs<'_, '_>) -> Result<usize, Pag
         match state.get(i) {
             Some(State::New) => {}
             Some(State::Open) => {
-                let id = node.attribute("id").unwrap_or_default();
-                return Err(PageError::UseCycle(id.chars().take(80).collect()));
+                let what = match elements.get(i).and_then(|e| e.attribute("id")) {
+                    Some(id) => format!("#{}", id.chars().take(80).collect::<String>()),
+                    None => "a marker".to_string(),
+                };
+                return Err(PageError::CopiesItself(what));
             }
             _ => continue,
         }
@@ -230,8 +408,7 @@ fn as_drawn(elements: &[Node<'_, '_>], refs: &Refs<'_, '_>) -> Result<usize, Pag
             *st = State::Open;
         }
         stack.push((i, true));
-        let next: Vec<usize> = holds.chain(target(&node)).collect();
-        stack.extend(next.into_iter().rev().map(|j| (j, false)));
+        stack.extend(edges(i).into_iter().rev().map(|(j, _)| (j, false)));
     }
     let (copied, shapes) = count.first().copied().unwrap_or_default();
     if copied > MAX_ELEMENTS {

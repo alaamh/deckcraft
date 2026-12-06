@@ -368,13 +368,13 @@ fn lines_spaced_differently_start_a_paragraph_with_the_extra_space_before_it() {
 }
 
 /// A 4 MiB page whose every span is painted with `url(#g)` and whose lines end with `url(#m)`,
-/// as many as the element bound allows, then empty comments up to the size bound, and the
+/// as many as the element bound allows with each arrowhead's copy counted (RV1331-2), then empty comments up to the size bound, and the
 /// gradient and the marker defined last (review RV1206A-R-15: each lookup walked the page).
 fn url_page() -> String {
     let mut body = String::with_capacity(deckcraft_svgdeck::MAX_PAGE_BYTES);
     for t in 0..3 {
         body.push_str(&format!(r#"<text x="10" y="{}" font-size="4">"#, 100 + t * 100));
-        body.push_str(&r#"<tspan fill="url(#g)">a</tspan>"#.repeat(6_000));
+        body.push_str(&r#"<tspan fill="url(#g)">a</tspan>"#.repeat(5_500));
         body.push_str("</text>");
     }
     for i in 0..1000 {
@@ -450,9 +450,18 @@ fn each_copy_a_use_makes_counts_against_the_element_and_shape_bounds() {
     let texts =
         page(&format!(r##"<defs><g id="t">{}</g></defs>{}"##, r#"<text x="1" y="9">t</text>"#.repeat(100), r##"<use href="#t"/>"##.repeat(60)));
     assert_eq!(refused(&[&texts]), Error::Page { page: 1, reason: PageError::TooManyShapes(deckcraft_svgdeck::MAX_SHAPES) });
+    // An id ending in a tab or a no-break space: the parser keeps it whole (RV1331-1).
+    for end in ["&#9;", "&#xA0;"] {
+        let odd = page(&format!(
+            r##"<defs><g id="a{end}">{}</g></defs>{}<rect width="9" height="9"/>"##,
+            "<g/>".repeat(400),
+            format!(r##"<use href="#a{end}"/>"##).repeat(50)
+        ));
+        assert_eq!(refused(&[&odd]), Error::Page { page: 1, reason: PageError::TooManyElements(max) }, "{end}");
+    }
     // A use that copies itself, through others.
     let cycle = page(r##"<g id="a"><use href="#b"/></g><g id="b"><use href="#c"/></g><g id="c"><use href="#a"/></g><rect width="9" height="9"/>"##);
-    assert_eq!(refused(&[&cycle]), Error::Page { page: 1, reason: PageError::UseCycle("a".into()) });
+    assert_eq!(refused(&[&cycle]), Error::Page { page: 1, reason: PageError::CopiesItself("#a".into()) });
     // Copies within the bounds still draw, one shape each.
     let fine = one(
         r##"<defs><rect id="r" width="10" height="10" fill="#FF0000"/></defs><use href="#r" x="20"/><use href="#r" x="40"/><use href="#r" x="60"/>"##,
@@ -463,4 +472,49 @@ fn each_copy_a_use_makes_counts_against_the_element_and_shape_bounds() {
         page(&format!(r##"<defs><g id="a">{}</g></defs>{}<rect width="9" height="9"/>"##, "<g/>".repeat(999), r##"<use href="#a"/>"##.repeat(18)));
     let over = deckcraft_svgdeck::MAX_DECK_ELEMENTS / 19_000 + 1;
     assert_eq!(refused(&vec![copied.as_str(); over]), Error::TooManyElements { page: over });
+}
+
+/// The parser draws a marker's content once at each vertex it lands on, so the bounds count it
+/// that many times (review RV1331-2: one path of 3,000 vertices with `marker-mid` naming a marker
+/// of 6,000 rects took 8.4 GB).
+#[test]
+fn marker_content_counts_once_for_each_vertex_it_is_drawn_at() {
+    let max = deckcraft_svgdeck::MAX_ELEMENTS;
+    let points: String = (0..100).map(|i| format!(" L{i} {}", i % 7)).collect();
+    // 301 elements drawn at 99 middle vertices.
+    let mid = page(&format!(
+        r##"<defs><marker id="m">{}</marker></defs><path d="M0 0{points}" stroke="#000000" marker-mid="url(#m)"/>"##,
+        "<g/>".repeat(300)
+    ));
+    assert_eq!(refused(&[&mid]), Error::Page { page: 1, reason: PageError::TooManyElements(max) });
+    // The same through the shorthand and through a style sheet, on a polyline.
+    let pts: String = (0..100).map(|i| format!("{i},{} ", i % 7)).collect();
+    let shorthand = page(&format!(
+        r##"<defs><marker id="m">{}</marker></defs><polyline points="{pts}" stroke="#000000" marker="url(#m)"/>"##,
+        "<g/>".repeat(300)
+    ));
+    assert_eq!(refused(&[&shorthand]), Error::Page { page: 1, reason: PageError::TooManyElements(max) });
+    let sheet = page(&format!(
+        r##"<style>polyline {{ marker-mid: url(#m) }}</style><defs><marker id="m">{}</marker></defs><polyline points="{pts}" stroke="#000000"/>"##,
+        "<g/>".repeat(300)
+    ));
+    assert_eq!(refused(&[&sheet]), Error::Page { page: 1, reason: PageError::TooManyElements(max) });
+    // Inherited from the <use> that copies the drawing.
+    let inherited = page(&format!(
+        r##"<defs><marker id="m">{}</marker><path id="p" d="M0 0{points}" stroke="#000000"/></defs><use href="#p" marker-mid="url(#m)"/>"##,
+        "<g/>".repeat(300)
+    ));
+    assert_eq!(refused(&[&inherited]), Error::Page { page: 1, reason: PageError::TooManyElements(max) });
+    // A marker whose content draws markers of its own, multiplied.
+    let nested = page(&format!(
+        r##"<defs><marker id="b">{}</marker><marker id="a"><path d="M0 0{points}" marker-mid="url(#b)"/></marker></defs><path d="M0 0 L1 1 L2 0 L3 1" stroke="#000000" marker-mid="url(#a)"/>"##,
+        "<g/>".repeat(60)
+    ));
+    assert_eq!(refused(&[&nested]), Error::Page { page: 1, reason: PageError::TooManyElements(max) });
+    // An arrowhead at each end of a long line still compiles: start and end are drawn once.
+    let long: String = (0..3000).map(|i| format!(" L{} {}", i % 1200, i % 9)).collect();
+    let arrow = one(&format!(
+        r##"<defs><marker id="h" markerWidth="4"><path d="M0 0L4 2L0 4Z"/></marker></defs><path d="M0 0{long}" stroke="#000000" fill="none" marker-end="url(#h)"/>"##
+    ));
+    assert_eq!(shapes(&arrow).len(), 1);
 }

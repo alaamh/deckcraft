@@ -63,13 +63,36 @@ fn used_texts(n: usize, uses: usize) -> String {
     svg(&body)
 }
 
+/// [`used_texts`] with the group's id ending in `end` (a character reference), which the
+/// parser keeps as part of the id (RV1331-1).
+fn used_texts_ending(end: &str) -> String {
+    used_texts(4_990, 190).replace(r#"id="u""#, &format!(r#"id="u{end}""#)).replace(r##"href="#u""##, &format!(r##"href="#u{end}""##))
+}
+
+/// One path of 3,000 vertices whose `marker-mid` names a marker of 6,000 rects (RV1331-2).
+fn marked_vertices() -> String {
+    let rects = r#"<rect width="1" height="1"/>"#.repeat(6_000);
+    let d: String = (0..3_000).map(|i| format!(" L{} {}", i % 1200, i % 9)).collect();
+    svg(&format!(
+        r##"<defs><marker id="m" markerWidth="4" markerHeight="4">{rects}</marker></defs><path d="M0 0{d}" stroke="#000000" marker-mid="url(#m)"/>"##
+    ))
+}
+
 #[test]
 fn hostile_pages_finish_within_a_time_and_memory_budget() {
     // The review's page (50,000 texts, 3.6 MB) took 32 s and 650 MB; it is now refused. The
     // most texts a page may draw compile. One group of 4,990 texts used 190 times (260 KB)
-    // took 610 MB before the parser's copies were counted (RV1206A2-22); it is refused too.
-    let cases =
-        [("review", url_texts(50_000), false), ("bound", url_texts(deckcraft_svgdeck::MAX_SHAPES), true), ("uses", used_texts(4_990, 190), false)];
+    // took 610 MB before the parser's copies were counted (RV1206A2-22); it is refused too, also
+    // when its id ends in a tab or a no-break space (613 MB, RV1331-1). One path of 3,000
+    // vertices with a middle marker of 6,000 rects took 8.4 GB (RV1331-2); it is refused.
+    let cases = [
+        ("review", url_texts(50_000), false),
+        ("bound", url_texts(deckcraft_svgdeck::MAX_SHAPES), true),
+        ("uses", used_texts(4_990, 190), false),
+        ("uses-tab", used_texts_ending("&#9;"), false),
+        ("uses-nbsp", used_texts_ending("&#xA0;"), false),
+        ("marker-mid", marked_vertices(), false),
+    ];
     for (name, page, compiles) in cases {
         let dir = temp_dir(name);
         std::fs::write(dir.join("p1.svg"), page).unwrap();
