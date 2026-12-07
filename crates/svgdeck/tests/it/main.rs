@@ -571,3 +571,25 @@ fn marker_rules_and_the_markers_one_element_names_are_bounded() {
         assert_eq!(refused(&[&shared]), Error::Page { page: 1, reason: PageError::TooManyElements(deckcraft_svgdeck::MAX_ELEMENTS) });
     }
 }
+
+/// The SVG parsers match every style rule against every element before the page's own checks,
+/// so the rules, and the rules times the elements, are bounded first (review RV1331-7: 200,000
+/// rules over 19,000 elements took more than 180 s).
+#[test]
+fn style_sheets_past_the_rule_bounds_are_refused_before_they_are_matched() {
+    use deckcraft_svgdeck::{MAX_STYLE_RULES, MAX_STYLE_WORK};
+    let rules = |n: usize| -> String { (0..n).map(|i| format!(".c{i}{{fill:#FF0000}}")).collect() };
+    let many = page(&format!(r#"<style>{}</style><rect class="c1" width="9" height="9"/>"#, rules(MAX_STYLE_RULES + 1)));
+    assert_eq!(refused(&[&many]), Error::Page { page: 1, reason: PageError::TooManyStyleRules(MAX_STYLE_RULES) });
+    // A selector list is one rule for each selector.
+    let list: Vec<String> = (0..=MAX_STYLE_RULES).map(|i| format!(".c{i}")).collect();
+    let listed = page(&format!(r#"<style>{} {{fill:#FF0000}}</style><rect class="c1" width="9" height="9"/>"#, list.join(",")));
+    assert_eq!(refused(&[&listed]), Error::Page { page: 1, reason: PageError::TooManyStyleRules(MAX_STYLE_RULES) });
+    // 300 rules are too many on a page of 15,000 elements.
+    let big = page(&format!(r#"<style>{}</style>{}<rect width="9" height="9"/>"#, rules(300), "<g/>".repeat(15_000)));
+    let Error::Page { reason: PageError::TooManyStyleRules(at), .. } = refused(&[&big]) else { panic!("not refused for its rules") };
+    assert!(at * 15_000 <= MAX_STYLE_WORK && at < 300, "{at}");
+    // An ordinary styled page compiles: 40 rules, 2,000 elements.
+    let styled = one(&format!(r#"<style>{}</style>{}<rect class="c1" width="9" height="9"/>"#, rules(40), "<g/>".repeat(2_000)));
+    assert_eq!(shapes(&styled).len(), 1);
+}

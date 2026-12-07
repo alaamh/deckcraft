@@ -93,6 +93,16 @@ fn marker_rules() -> String {
     svg(&format!("<style>{rules}</style><defs>{markers}</defs>{lines}"))
 }
 
+/// 200,000 style rules over 19,000 elements, just under the page size bound (RV1331-7: more than
+/// 180 s in the SVG parsers' style matching).
+fn style_rules() -> String {
+    let rules: String = (0..200_000).map(|i| format!(".c{i}{{fill:#F00}}")).collect();
+    let mut body = format!("<style>{rules}</style>{}", "<g/>".repeat(19_000));
+    let room = deckcraft_svgdeck::MAX_PAGE_BYTES.saturating_sub(svg("").len() + body.len() + 64);
+    body.push_str(&" ".repeat(room));
+    svg(&body)
+}
+
 #[test]
 fn hostile_pages_finish_within_a_time_and_memory_budget() {
     // The review's page (50,000 texts, 3.6 MB) took 32 s and 650 MB; it is now refused. The
@@ -101,6 +111,7 @@ fn hostile_pages_finish_within_a_time_and_memory_budget() {
     // when its id ends in a tab or a no-break space (613 MB, RV1331-1). One path of 3,000
     // vertices with a middle marker of 6,000 rects took 8.4 GB (RV1331-2); it is refused. 9,000
     // markers sharing an id took 1.36 GB, and 9,000 marker rules 1.18 GB (RV1331-5); both refused.
+    // 200,000 style rules over 19,000 elements took more than 180 s (RV1331-7); refused at once.
     let cases = [
         ("review", url_texts(50_000), false),
         ("bound", url_texts(deckcraft_svgdeck::MAX_SHAPES), true),
@@ -110,6 +121,7 @@ fn hostile_pages_finish_within_a_time_and_memory_budget() {
         ("marker-mid", marked_vertices(), false),
         ("shared-id", shared_marker_id(), false),
         ("marker-rules", marker_rules(), false),
+        ("style-rules", style_rules(), false),
     ];
     for (name, page, compiles) in cases {
         let dir = temp_dir(name);
@@ -118,6 +130,10 @@ fn hostile_pages_finish_within_a_time_and_memory_budget() {
         let Some((o, peak, took)) = timed_pages(&dir, &out) else { return };
         assert!(peak <= CEILING, "{name}: peaked at {} MB", peak >> 20);
         assert!(took <= WALL, "{name}: took {took:?}");
+        // Refused on its rule count, before any style is matched.
+        if name == "style-rules" {
+            assert!(took < Duration::from_secs(1), "{name}: took {took:?}");
+        }
         assert_eq!(o.status.success(), compiles, "{name}: {}", String::from_utf8_lossy(&o.stderr));
         assert_eq!(out.exists(), compiles, "{name}");
         let _ = std::fs::remove_dir_all(dir);

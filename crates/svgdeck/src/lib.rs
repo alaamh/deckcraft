@@ -60,6 +60,11 @@ pub const MAX_SHAPES: usize = 5_000;
 pub const MAX_MARKER_RULES: usize = 256;
 /// Different markers one element may name for any one of start, middle and end.
 pub const MAX_MARKER_VALUES: usize = 16;
+/// Style sheet rules one page may hold (each selector of a list counted).
+pub const MAX_STYLE_RULES: usize = 2_000;
+/// Style sheet rules times elements one page may have: the SVG parsers match every rule against
+/// every element, so this bounds that work (200 rules on a page of 20,000 elements).
+pub const MAX_STYLE_WORK: usize = 4_000_000;
 /// Bytes one page's speaker notes may have.
 pub const MAX_NOTES_BYTES: usize = 64 << 10;
 /// Points per SVG pixel (96 pixels to the inch, 72 points to the inch).
@@ -101,6 +106,9 @@ pub enum PageError {
     /// marker".
     #[error("{0} is copied into itself, by a <use> or a marker")]
     CopiesItself(String),
+    /// The most rules the page's style sheets may hold at its number of elements.
+    #[error("the page's style sheets hold more than {0} rules for its number of elements; set the style on the elements instead")]
+    TooManyStyleRules(usize),
     #[error("the page's style sheet sets markers in more than {0} rules")]
     TooManyMarkerRules(usize),
     #[error("an element of the page names more than {0} markers for one end")]

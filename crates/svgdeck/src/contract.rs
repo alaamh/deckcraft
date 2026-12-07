@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use deckcraft_model::style::LineEnd;
 
 use crate::text::{self, TextItem};
-use crate::{MAX_ELEMENTS, MAX_MARKER_RULES, MAX_MARKER_VALUES, MAX_PAGE_BYTES, MAX_SHAPES, PageError};
+use crate::{MAX_ELEMENTS, MAX_MARKER_RULES, MAX_MARKER_VALUES, MAX_PAGE_BYTES, MAX_SHAPES, MAX_STYLE_RULES, MAX_STYLE_WORK, PageError};
 
 type Node<'a, 'i> = roxmltree::Node<'a, 'i>;
 
@@ -106,9 +106,41 @@ fn parse(svg: &str) -> Result<roxmltree::Document<'_>, PageError> {
     if svg.len() > MAX_PAGE_BYTES {
         return Err(PageError::TooLarge(MAX_PAGE_BYTES));
     }
-    craft_svg::tree::text(svg.as_bytes(), &limits()).map_err(|e| PageError::NotSvg(e.to_string()))?;
     let options = roxmltree::ParsingOptions { allow_dtd: false, nodes_limit: 4_000_000, ..Default::default() };
-    roxmltree::Document::parse_with_options(svg, options).map_err(|e| PageError::NotSvg(e.to_string()))
+    let doc = match roxmltree::Document::parse_with_options(svg, options) {
+        Ok(doc) => doc,
+        // Not XML: the SVG check names what is wrong first, as before.
+        Err(e) => {
+            craft_svg::tree::text(svg.as_bytes(), &limits()).map_err(|e| PageError::NotSvg(e.to_string()))?;
+            return Err(PageError::NotSvg(e.to_string()));
+        }
+    };
+    style_bound(&doc)?;
+    craft_svg::tree::text(svg.as_bytes(), &limits()).map_err(|e| PageError::NotSvg(e.to_string()))?;
+    Ok(doc)
+}
+
+/// Refuse a page whose style sheets hold more rules than [`MAX_STYLE_RULES`], or more than
+/// [`MAX_STYLE_WORK`] divided by its elements, before the SVG check matches every rule against
+/// every element (review RV1331-7: 200,000 rules over 19,000 elements took more than 180 s).
+/// Rules are counted from above: each `{` and each `,` in a `<style>` (a selector list is one
+/// rule a selector), so a comma in a declaration only counts against the page.
+fn style_bound(doc: &roxmltree::Document<'_>) -> Result<(), PageError> {
+    let mut rules = 0usize;
+    let mut elements = 0usize;
+    for node in doc.descendants().filter(roxmltree::Node::is_element) {
+        elements += 1;
+        if node.tag_name().name() == "style" {
+            for text in node.descendants().filter_map(|t| t.text()) {
+                rules = rules.saturating_add(text.bytes().filter(|&b| b == b'{' || b == b',').count());
+            }
+        }
+    }
+    let most = MAX_STYLE_RULES.min(MAX_STYLE_WORK / elements.max(1));
+    if rules > most {
+        return Err(PageError::TooManyStyleRules(most));
+    }
+    Ok(())
 }
 
 /// The canvas of the first page.
