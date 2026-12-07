@@ -7,7 +7,10 @@ use std::collections::HashMap;
 use deckcraft_model::style::LineEnd;
 
 use crate::text::{self, TextItem};
-use crate::{MAX_ELEMENTS, MAX_MARKER_RULES, MAX_MARKER_VALUES, MAX_PAGE_BYTES, MAX_SHAPES, MAX_STYLE_RULES, MAX_STYLE_WORK, PageError};
+use crate::{
+    MAX_ELEMENTS, MAX_MARKER_RULES, MAX_MARKER_VALUES, MAX_PAGE_BYTES, MAX_SELECTOR_STEPS, MAX_SHAPES, MAX_STYLE_COPIES, MAX_STYLE_DECLARATIONS,
+    MAX_STYLE_RULES, MAX_STYLE_TEXT_SQUARE, MAX_STYLE_WORK, PageError, StyleCost,
+};
 
 type Node<'a, 'i> = roxmltree::Node<'a, 'i>;
 
@@ -120,27 +123,127 @@ fn parse(svg: &str) -> Result<roxmltree::Document<'_>, PageError> {
     Ok(doc)
 }
 
-/// Refuse a page whose style sheets hold more rules than [`MAX_STYLE_RULES`], or more than
-/// [`MAX_STYLE_WORK`] divided by its elements, before the SVG check matches every rule against
-/// every element (review RV1331-7: 200,000 rules over 19,000 elements took more than 180 s).
-/// Rules are counted from above: each `{` and each `,` in a `<style>` (a selector list is one
-/// rule a selector), so a comma in a declaration only counts against the page.
+/// Refuse a page whose style would cost more to parse and apply than its bounds, before the SVG
+/// check parses and matches it. In this order, each check bounding the cost of the next:
+///
+/// - Rules, counted from above: each `{` and each `,` of a `<style>` text (a selector list is
+///   one rule a selector). More than [`MAX_STYLE_RULES`], or more than [`MAX_STYLE_WORK`] divided
+///   by the elements, is refused (review RV1331-7: 200,000 rules over 19,000 elements took more
+///   than 180 s).
+/// - Text: the style parser finds each declaration's line from the start of its text, so the
+///   squares of the `<style>` texts' and `style` attributes' lengths are summed
+///   ([`MAX_STYLE_TEXT_SQUARE`]; one rule or one attribute of 450,000 declarations took more
+///   than 180 s).
+/// - Declarations the parser copies, counted from above as rules times colons
+///   ([`MAX_STYLE_DECLARATIONS`]).
+/// - Selectors: the sheets are parsed with the parser the SVG parser uses and every selector is
+///   matched against every element as it matches them, each step counted
+///   ([`MAX_SELECTOR_STEPS`]): a compound checks each of its parts and each descendant step
+///   tries every ancestor, backtracking (one compound of 1.9 million parts over 19,000
+///   elements, or nine descendant steps over 250 nested groups, took more than 180 s). Past the
+///   bound every step fails, so the matching ends at once.
+/// - Then the declarations copied to the elements matched ([`MAX_STYLE_COPIES`]).
 fn style_bound(doc: &roxmltree::Document<'_>) -> Result<(), PageError> {
-    let mut rules = 0usize;
+    let mut rules = 0u64;
+    let mut colons = 0u64;
+    let mut square = 0u64;
     let mut elements = 0usize;
+    let mut sheets = Vec::new();
     for node in doc.descendants().filter(roxmltree::Node::is_element) {
         elements += 1;
+        if let Some(style) = node.attribute("style") {
+            square = square.saturating_add((style.len() as u64).saturating_pow(2));
+        }
         if node.tag_name().name() == "style" {
-            for text in node.descendants().filter_map(|t| t.text()) {
-                rules = rules.saturating_add(text.bytes().filter(|&b| b == b'{' || b == b',').count());
+            let mut len = 0u64;
+            for text in node.children().filter(roxmltree::Node::is_text).filter_map(|t| t.text()) {
+                len = len.saturating_add(text.len() as u64);
+                for b in text.bytes() {
+                    match b {
+                        b'{' | b',' => rules += 1,
+                        b':' => colons += 1,
+                        _ => {}
+                    }
+                }
+                sheets.push(text);
             }
+            square = square.saturating_add(len.saturating_pow(2));
         }
     }
     let most = MAX_STYLE_RULES.min(MAX_STYLE_WORK / elements.max(1));
-    if rules > most {
+    if rules > most as u64 {
         return Err(PageError::TooManyStyleRules(most));
     }
+    if square > MAX_STYLE_TEXT_SQUARE {
+        return Err(PageError::StyleTooCostly(StyleCost::Text));
+    }
+    if rules.saturating_mul(colons) > MAX_STYLE_DECLARATIONS {
+        return Err(PageError::StyleTooCostly(StyleCost::Copies));
+    }
+    if sheets.is_empty() {
+        return Ok(());
+    }
+    // Each text as its own sheet: every rule the SVG parser reads (the first text of a sheet
+    // whose `type` is absent or `text/css`), and more.
+    let mut sheet = simplecss::StyleSheet::new();
+    for text in sheets {
+        sheet.parse_more(text);
+    }
+    let steps = std::cell::Cell::new(0u64);
+    let mut copies = 0u64;
+    for rule in &sheet.rules {
+        let declarations = rule.declarations.len() as u64;
+        for node in doc.descendants().filter(roxmltree::Node::is_element) {
+            if rule.selector.matches(&Counted { node, steps: &steps }) {
+                copies = copies.saturating_add(declarations);
+            }
+        }
+        if steps.get() > MAX_SELECTOR_STEPS {
+            return Err(PageError::StyleTooCostly(StyleCost::Selectors));
+        }
+    }
+    if copies > MAX_STYLE_COPIES {
+        return Err(PageError::StyleTooCostly(StyleCost::Copies));
+    }
     Ok(())
+}
+
+/// A page element as `simplecss` matches selectors against it, as the SVG parser does, each
+/// step counted in `steps` (an attribute check by the bytes it reads); past
+/// [`MAX_SELECTOR_STEPS`] every step fails.
+struct Counted<'s, 'a, 'i> {
+    node: Node<'a, 'i>,
+    steps: &'s std::cell::Cell<u64>,
+}
+
+impl Counted<'_, '_, '_> {
+    /// Count `n` steps; whether the bound still holds.
+    fn step(&self, n: u64) -> bool {
+        let steps = self.steps.get().saturating_add(n);
+        self.steps.set(steps);
+        steps <= MAX_SELECTOR_STEPS
+    }
+}
+
+impl simplecss::Element for Counted<'_, '_, '_> {
+    fn parent_element(&self) -> Option<Self> {
+        let parent = self.node.parent_element().filter(|_| self.step(1))?;
+        Some(Counted { node: parent, steps: self.steps })
+    }
+    fn prev_sibling_element(&self) -> Option<Self> {
+        let sibling = self.node.prev_sibling_element().filter(|_| self.step(1))?;
+        Some(Counted { node: sibling, steps: self.steps })
+    }
+    fn has_local_name(&self, name: &str) -> bool {
+        self.step(1) && self.node.tag_name().name() == name
+    }
+    fn attribute_matches(&self, local_name: &str, operator: simplecss::AttributeOperator) -> bool {
+        let value = self.node.attribute(local_name);
+        self.step(1 + value.map_or(0, |v| v.len() as u64 / 16)) && value.is_some_and(|v| operator.matches(v))
+    }
+    fn pseudo_class_matches(&self, class: simplecss::PseudoClass) -> bool {
+        self.step(1) && matches!(class, simplecss::PseudoClass::FirstChild) && self.node.prev_sibling_element().is_none()
+    }
 }
 
 /// The canvas of the first page.

@@ -65,6 +65,21 @@ pub const MAX_STYLE_RULES: usize = 2_000;
 /// Style sheet rules times elements one page may have: the SVG parsers match every rule against
 /// every element, so this bounds that work (200 rules on a page of 20,000 elements).
 pub const MAX_STYLE_WORK: usize = 4_000_000;
+/// The sum of the squares of the byte lengths of a page's `<style>` texts and `style` attributes
+/// (one 64 KiB sheet): the style parser finds each declaration's line from the start of its
+/// text, so its time grows with the square of the text.
+pub const MAX_STYLE_TEXT_SQUARE: u64 = 1 << 32;
+/// Declarations the style parser may copy, counted from above as the rules times the
+/// declarations of a page's style sheets: a rule's declarations are copied for each selector of
+/// its list.
+pub const MAX_STYLE_DECLARATIONS: u64 = 1 << 20;
+/// Declarations the SVG parser copies to the elements: each rule's declarations to each element
+/// it matches.
+pub const MAX_STYLE_COPIES: u64 = 16_000_000;
+/// Steps of matching every style selector against every element, as the SVG parser matches
+/// them: each element, ancestor or sibling tried and each part checked (an attribute by the
+/// bytes it reads, 16 a step).
+pub const MAX_SELECTOR_STEPS: u64 = 32_000_000;
 /// Bytes one page's speaker notes may have.
 pub const MAX_NOTES_BYTES: usize = 64 << 10;
 /// Points per SVG pixel (96 pixels to the inch, 72 points to the inch).
@@ -109,12 +124,30 @@ pub enum PageError {
     /// The most rules the page's style sheets may hold at its number of elements.
     #[error("the page's style sheets hold more than {0} rules for its number of elements; set the style on the elements instead")]
     TooManyStyleRules(usize),
+    /// The page's style costs more to apply than its bound, before any of it is parsed or
+    /// matched.
+    #[error("the page's {0}; set the style on the elements instead")]
+    StyleTooCostly(StyleCost),
     #[error("the page's style sheet sets markers in more than {0} rules")]
     TooManyMarkerRules(usize),
     #[error("an element of the page names more than {0} markers for one end")]
     TooManyMarkerValues(usize),
     #[error("the page draws nothing")]
     Empty,
+}
+
+/// Which cost of a page's style is past its bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum StyleCost {
+    /// [`MAX_STYLE_TEXT_SQUARE`].
+    #[error("style text is too long to parse")]
+    Text,
+    /// [`MAX_STYLE_DECLARATIONS`] or [`MAX_STYLE_COPIES`].
+    #[error("style sheets copy too many declarations to the elements")]
+    Copies,
+    /// [`MAX_SELECTOR_STEPS`].
+    #[error("style selectors are too long or take too many steps for its elements")]
+    Selectors,
 }
 
 /// Why a deck cannot be compiled.

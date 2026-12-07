@@ -593,3 +593,39 @@ fn style_sheets_past_the_rule_bounds_are_refused_before_they_are_matched() {
     let styled = one(&format!(r#"<style>{}</style>{}<rect class="c1" width="9" height="9"/>"#, rules(40), "<g/>".repeat(2_000)));
     assert_eq!(shapes(&styled).len(), 1);
 }
+
+/// One rule can cost far more than its count: a long compound selector is checked part by part
+/// on every element, a chain of descendant steps is tried along every set of ancestors, each
+/// declaration is copied to every element its rule matches, and the style parser finds each
+/// declaration's line from the start of its text. So the style text, the declarations copied and
+/// the selector work are bounded before any of it is parsed or matched (review of PR 1335).
+#[test]
+fn style_rules_that_cost_more_than_their_count_are_refused_before_they_are_matched() {
+    use deckcraft_svgdeck::StyleCost;
+    let costly = |body: &str, cost: StyleCost| {
+        assert_eq!(refused(&[&page(body)]), Error::Page { page: 1, reason: PageError::StyleTooCostly(cost) }, "{}", &body[..body.len().min(80)]);
+    };
+    let rect = r#"<rect class="x" width="9" height="9"/>"#;
+    // Five descendant steps over 120 nested groups: every set of five ancestors is tried.
+    let deep = format!("{}{rect}{}", "<g>".repeat(120), "</g>".repeat(120));
+    costly(&format!("<style>y g g g g .x{{fill:#FF0000}}</style>{deep}"), StyleCost::Selectors);
+    // One compound of 30,000 classes, checked on each of 5,000 elements.
+    costly(&format!(r#"<style>{}{{fill:#FF0000}}</style>{}{rect}"#, ".a".repeat(30_000), r#"<g class="a"/>"#.repeat(5_000)), StyleCost::Selectors);
+    // 2,000 declarations copied to each of 10,000 elements.
+    costly(&format!("<style>*{{{}}}</style>{}{rect}", "fill:red;".repeat(2_000), "<g/>".repeat(10_000)), StyleCost::Copies);
+    // A style attribute of 8,000 declarations: each one's line is found from the start.
+    costly(&format!(r#"<rect style="{}" width="9" height="9"/>"#, "fill:red;".repeat(8_000)), StyleCost::Text);
+    costly(&format!("<style>.x{{{}}}</style>{rect}", "fill:red;".repeat(8_000)), StyleCost::Text);
+    // A real drawn page compiles: 40 rules, some with descendant and child steps, over 2,000
+    // elements five deep.
+    let rules: String = (0..40)
+        .map(|i| match i % 3 {
+            0 => format!(".c{i}{{fill:#FF0000;stroke:#000000}}"),
+            1 => format!(".flow g.c{i}{{stroke-width:2}}"),
+            _ => format!("g > rect.c{i}, .n{i} rect{{opacity:0.5}}"),
+        })
+        .collect();
+    let groups = format!("<g><g><g><g>{}</g></g></g></g>", r#"<g class="flow"><rect class="c1" width="9" height="9"/></g>"#.repeat(990));
+    let styled = one(&format!("<style>{rules}</style>{groups}"));
+    assert!(!shapes(&styled).is_empty());
+}

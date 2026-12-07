@@ -103,6 +103,25 @@ fn style_rules() -> String {
     svg(&body)
 }
 
+/// Pages under the page size bound whose few style rules cost far more than their count (review
+/// of PR 1335): each ran more than 180 s.
+fn costly_style(kind: &str) -> String {
+    let deep = |n: usize| format!("{}<rect class=\"x\" width=\"9\" height=\"9\"/>{}", "<g>".repeat(n), "</g>".repeat(n));
+    match kind {
+        // One compound of 1.9 million classes over 19,000 elements, in four sheets.
+        "compound" => {
+            let sheet = format!("<style>{}{{fill:#F00}}</style>", ".a".repeat(475_000));
+            svg(&format!("{}{}", sheet.repeat(4), "<g class=\"a\"/>".repeat(19_000)))
+        }
+        // Nine descendant steps over 250 nested groups.
+        "descendants" => svg(&format!("<style>y{} .x{{fill:#F00}}</style>{}", " g".repeat(8), deep(250))),
+        // One rule of 450,000 declarations.
+        "declarations" => svg(&format!("<style>.x{{{}}}</style><rect class=\"x\" width=\"9\" height=\"9\"/>", "fill:red;".repeat(450_000))),
+        // One style attribute of 450,000 declarations.
+        _ => svg(&format!("<rect style=\"{}\" width=\"9\" height=\"9\"/>", "fill:red;".repeat(450_000))),
+    }
+}
+
 #[test]
 fn hostile_pages_finish_within_a_time_and_memory_budget() {
     // The review's page (50,000 texts, 3.6 MB) took 32 s and 650 MB; it is now refused. The
@@ -112,6 +131,8 @@ fn hostile_pages_finish_within_a_time_and_memory_budget() {
     // vertices with a middle marker of 6,000 rects took 8.4 GB (RV1331-2); it is refused. 9,000
     // markers sharing an id took 1.36 GB, and 9,000 marker rules 1.18 GB (RV1331-5); both refused.
     // 200,000 style rules over 19,000 elements took more than 180 s (RV1331-7); refused at once.
+    // A compound selector of 1.9 million parts, nine descendant steps over 250 nested groups, and
+    // 450,000 declarations in one rule or one style attribute each took more than 180 s.
     let cases = [
         ("review", url_texts(50_000), false),
         ("bound", url_texts(deckcraft_svgdeck::MAX_SHAPES), true),
@@ -122,6 +143,10 @@ fn hostile_pages_finish_within_a_time_and_memory_budget() {
         ("shared-id", shared_marker_id(), false),
         ("marker-rules", marker_rules(), false),
         ("style-rules", style_rules(), false),
+        ("compound-selector", costly_style("compound"), false),
+        ("descendant-selector", costly_style("descendants"), false),
+        ("declarations", costly_style("declarations"), false),
+        ("style-attribute", costly_style("attribute"), false),
     ];
     for (name, page, compiles) in cases {
         let dir = temp_dir(name);
@@ -131,7 +156,7 @@ fn hostile_pages_finish_within_a_time_and_memory_budget() {
         assert!(peak <= CEILING, "{name}: peaked at {} MB", peak >> 20);
         assert!(took <= WALL, "{name}: took {took:?}");
         // Refused on its rule count, before any style is matched.
-        if name == "style-rules" {
+        if name == "style-rules" || name.contains("selector") || name.starts_with("declarations") || name == "style-attribute" {
             assert!(took < Duration::from_secs(1), "{name}: took {took:?}");
         }
         assert_eq!(o.status.success(), compiles, "{name}: {}", String::from_utf8_lossy(&o.stderr));
