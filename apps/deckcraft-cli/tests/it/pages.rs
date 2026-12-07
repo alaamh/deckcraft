@@ -78,13 +78,29 @@ fn marked_vertices() -> String {
     ))
 }
 
+/// 9,000 markers sharing one id and 9,000 lines naming it (RV1331-5).
+fn shared_marker_id() -> String {
+    let markers = r#"<marker id="m"/>"#.repeat(9_000);
+    let lines: String = (0..9_000).map(|i| format!(r##"<line x1="0" y1="{i}" x2="9" y2="{i}" stroke="#000000" marker-end="url(#m)"/>"##)).collect();
+    svg(&format!("<defs>{markers}</defs>{lines}"))
+}
+
+/// 9,000 style rules each naming a marker, over 5,000 markers and 5,000 lines (RV1331-5).
+fn marker_rules() -> String {
+    let rules: String = (0..9_000).map(|i| format!("line{{marker-end:url(#m{})}}", i % 5_000)).collect();
+    let markers: String = (0..5_000).map(|i| format!(r#"<marker id="m{i}"/>"#)).collect();
+    let lines: String = (0..5_000).map(|i| format!(r##"<line x1="0" y1="{i}" x2="9" y2="{i}" stroke="#000000"/>"##)).collect();
+    svg(&format!("<style>{rules}</style><defs>{markers}</defs>{lines}"))
+}
+
 #[test]
 fn hostile_pages_finish_within_a_time_and_memory_budget() {
     // The review's page (50,000 texts, 3.6 MB) took 32 s and 650 MB; it is now refused. The
     // most texts a page may draw compile. One group of 4,990 texts used 190 times (260 KB)
     // took 610 MB before the parser's copies were counted (RV1206A2-22); it is refused too, also
     // when its id ends in a tab or a no-break space (613 MB, RV1331-1). One path of 3,000
-    // vertices with a middle marker of 6,000 rects took 8.4 GB (RV1331-2); it is refused.
+    // vertices with a middle marker of 6,000 rects took 8.4 GB (RV1331-2); it is refused. 9,000
+    // markers sharing an id took 1.36 GB, and 9,000 marker rules 1.18 GB (RV1331-5); both refused.
     let cases = [
         ("review", url_texts(50_000), false),
         ("bound", url_texts(deckcraft_svgdeck::MAX_SHAPES), true),
@@ -92,6 +108,8 @@ fn hostile_pages_finish_within_a_time_and_memory_budget() {
         ("uses-tab", used_texts_ending("&#9;"), false),
         ("uses-nbsp", used_texts_ending("&#xA0;"), false),
         ("marker-mid", marked_vertices(), false),
+        ("shared-id", shared_marker_id(), false),
+        ("marker-rules", marker_rules(), false),
     ];
     for (name, page, compiles) in cases {
         let dir = temp_dir(name);

@@ -547,3 +547,27 @@ fn an_arrowhead_set_by_a_style_sheet_or_a_group_is_not_counted_inside_itself() {
     );
     assert!(matches!(refused(&[&looped]), Error::Page { page: 1, reason: PageError::CopiesItself(_) }));
 }
+
+/// Resolving markers stays linear in the page (review RV1331-5): markers sharing an id are one
+/// lookup, and the marker rules and the markers one element names are bounded.
+#[test]
+fn marker_rules_and_the_markers_one_element_names_are_bounded() {
+    use deckcraft_svgdeck::{MAX_MARKER_RULES, MAX_MARKER_VALUES};
+    let rules: String = (0..=MAX_MARKER_RULES).map(|i| format!(".c{i} {{ marker-end: url(#m) }} ")).collect();
+    let sheet = page(&format!(
+        r##"<style>{rules}</style><defs><marker id="m"><path d="M0 0L4 2L0 4Z"/></marker></defs><line x1="0" y1="9" x2="99" y2="9" stroke="#000000"/>"##
+    ));
+    assert_eq!(refused(&[&sheet]), Error::Page { page: 1, reason: PageError::TooManyMarkerRules(MAX_MARKER_RULES) });
+    let markers: String = (0..=MAX_MARKER_VALUES).map(|i| format!(r#"<marker id="m{i}"><path d="M0 0L4 2L0 4Z"/></marker>"#)).collect();
+    let style: String = (0..=MAX_MARKER_VALUES).map(|i| format!("marker-end: url(#m{i}); ")).collect();
+    let named = page(&format!(r##"<defs>{markers}</defs><line x1="0" y1="9" x2="99" y2="9" stroke="#000000" style="{style}"/>"##));
+    assert_eq!(refused(&[&named]), Error::Page { page: 1, reason: PageError::TooManyMarkerValues(MAX_MARKER_VALUES) });
+    // Markers sharing an id: whichever the parser takes, the larger is counted.
+    let points: String = (0..100).map(|i| format!(" L{i} {}", i % 7)).collect();
+    let big = format!(r#"<marker id="m">{}</marker>"#, "<g/>".repeat(300));
+    let small = r#"<marker id="m"><g/></marker>"#;
+    for defs in [format!("{small}{big}"), format!("{big}{small}")] {
+        let shared = page(&format!(r##"<defs>{defs}</defs><path d="M0 0{points}" stroke="#000000" marker-mid="url(#m)"/>"##));
+        assert_eq!(refused(&[&shared]), Error::Page { page: 1, reason: PageError::TooManyElements(deckcraft_svgdeck::MAX_ELEMENTS) });
+    }
+}

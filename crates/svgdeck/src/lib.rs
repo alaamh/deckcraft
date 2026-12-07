@@ -56,6 +56,10 @@ pub const MAX_ELEMENTS: usize = 20_000;
 pub const MAX_DECK_ELEMENTS: usize = 150_000;
 /// Shapes one page may make; a page that would make more is refused.
 pub const MAX_SHAPES: usize = 5_000;
+/// Style sheet rules setting a marker property one page may have.
+pub const MAX_MARKER_RULES: usize = 256;
+/// Different markers one element may name for any one of start, middle and end.
+pub const MAX_MARKER_VALUES: usize = 16;
 /// Bytes one page's speaker notes may have.
 pub const MAX_NOTES_BYTES: usize = 64 << 10;
 /// Points per SVG pixel (96 pixels to the inch, 72 points to the inch).
@@ -97,6 +101,10 @@ pub enum PageError {
     /// marker".
     #[error("{0} is copied into itself, by a <use> or a marker")]
     CopiesItself(String),
+    #[error("the page's style sheet sets markers in more than {0} rules")]
+    TooManyMarkerRules(usize),
+    #[error("an element of the page names more than {0} markers for one end")]
+    TooManyMarkerValues(usize),
     #[error("the page draws nothing")]
     Empty,
 }
