@@ -120,6 +120,8 @@ fn costly_style(kind: &str) -> String {
             let list: Vec<String> = (0..990).map(|i| format!(".c{i}")).collect();
             svg(&format!("<style>{}{{{}}}</style><rect class=\"c1\" width=\"9\" height=\"9\"/>", list.join(","), "fill:red;".repeat(110_000)))
         }
+        // One declaration of 200,000 unitless numbers (45.6 s on 0f787bac, review RV1341-1).
+        "numbers" => svg(&format!("<style>.x{{stroke-dasharray:{}}}</style><rect class=\"x\" width=\"9\" height=\"9\"/>", "1 ".repeat(200_000))),
         // One rule of 450,000 declarations.
         "declarations" => svg(&format!("<style>.x{{{}}}</style><rect class=\"x\" width=\"9\" height=\"9\"/>", "fill:red;".repeat(450_000))),
         // One style attribute of 450,000 declarations.
@@ -152,6 +154,7 @@ fn hostile_pages_finish_within_a_time_and_memory_budget() {
         ("descendant-selector", costly_style("descendants"), false),
         ("declarations", costly_style("declarations"), false),
         ("declarations-shared", costly_style("list"), false),
+        ("declarations-numbers", costly_style("numbers"), false),
         ("style-attribute", costly_style("attribute"), false),
     ];
     for (name, page, compiles) in cases {

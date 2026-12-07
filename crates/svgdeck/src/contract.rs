@@ -206,8 +206,9 @@ fn style_bound(doc: &roxmltree::Document<'_>) -> Result<(), PageError> {
 /// - `work`: the places that can find a line from the start of the text (an identifier, a byte
 ///   or a value not found, a value left empty), times the text's length. A declaration has at
 ///   most two (the term after its value, an empty value) and needs a `:`; a `#` may add one, an
-///   `@` one, and a rule set or a failed declaration three, each set opened by a `{` or ended by
-///   the text.
+///   `@` one, a number whose unit is not found one ([`unit_may_fail`]: one declaration may hold
+///   any number of them), and a rule set or a failed declaration three, each set opened by a `{`
+///   or ended by the text.
 /// - `declarations`: the declarations copied, a rule set's for each selector of its list. Each
 ///   declaration needs its own `:`, a set's declarations come after the `{` that ends its
 ///   selectors, and each selector past the first needs a `,` before that `{`. Whatever the
@@ -227,7 +228,11 @@ impl TextCost {
         // The commas before the last `{` seen.
         let mut before_open = 0u64;
         let mut declarations = 0u64;
-        for b in text.bytes() {
+        let bytes = text.as_bytes();
+        for (at, &b) in bytes.iter().enumerate() {
+            if unit_may_fail(bytes, at) {
+                places = places.saturating_add(1);
+            }
             match b {
                 b',' => commas += 1,
                 b'{' => {
@@ -244,6 +249,25 @@ impl TextCost {
         }
         self.work = self.work.saturating_add(places.saturating_mul(text.len() as u64));
         self.declarations = self.declarations.saturating_add(declarations);
+    }
+}
+
+/// Whether a number term of a value may end at `at` and its unit not be found (review RV1341-1):
+/// simplecss reads a number (`0-9 . + -` then digits, a `.` and digits) and then asks for a unit
+/// identifier, and when none follows it finds the line of that place from the start of the text
+/// and drops it. A term ends where its digits stop, so the byte after it is not a digit; the unit
+/// is found when a `%`, a name start (an ASCII letter, `_` or `\`) or a `-` and a name start
+/// follow. Every other ending is counted: from above, as a byte that is not ASCII or a `.` before
+/// digits counts though the parser may read on.
+fn unit_may_fail(bytes: &[u8], at: usize) -> bool {
+    let name_start = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'\\'));
+    if !matches!(bytes[at], b'0'..=b'9' | b'.' | b'+' | b'-') {
+        return false;
+    }
+    match bytes.get(at + 1) {
+        Some(b'0'..=b'9' | b'%') => false,
+        Some(b'-') => !name_start(bytes.get(at + 2)),
+        next => !name_start(next),
     }
 }
 

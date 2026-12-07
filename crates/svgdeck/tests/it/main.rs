@@ -647,6 +647,16 @@ fn ordinary_style_sheets_compile_whatever_their_rule_count_or_length() {
     let font = format!("@font-face{{font-family:Brand;src:url(data:font/woff2;base64,{})}}", "QUJD".repeat(22_500));
     assert!(font.len() > 90_000);
     assert_eq!(shapes(&one(&format!("<style>{font} .c1{{fill:#F00}}</style>{rect}"))).len(), 1);
+    // One declaration of many unitless numbers: the parser finds a line for each number whose
+    // unit it looks for and does not find (review RV1341-1: 200,000 ran 45.6 s), in a sheet and
+    // in a style attribute.
+    let numbers = "1 ".repeat(200_000);
+    let sheet = page(&format!("<style>.c1{{stroke-dasharray:{numbers}}}</style>{rect}"));
+    assert_eq!(refused(&[&sheet]), Error::Page { page: 1, reason: PageError::StyleTooCostly(StyleCost::Text) });
+    let attribute = page(&format!(r#"<rect style="stroke-dasharray:{numbers}" width="9" height="9"/>"#));
+    assert_eq!(refused(&[&attribute]), Error::Page { page: 1, reason: PageError::StyleTooCostly(StyleCost::Text) });
+    // Numbers with their units, and an ordinary dash array, are cheap and compile.
+    assert_eq!(shapes(&one(&format!("<style>.c1{{stroke-dasharray:4 2;stroke-width:2px;opacity:50%}}</style>{rect}"))).len(), 1);
     // A selector list sharing many declarations is still refused: each is copied for each selector.
     let list: Vec<String> = (0..990).map(|i| format!(".c{i}")).collect();
     let shared = page(&format!("<style>{}{{{}}}</style>{rect}", list.join(","), "fill:red;".repeat(2_000)));
