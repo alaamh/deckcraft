@@ -115,6 +115,11 @@ fn costly_style(kind: &str) -> String {
         }
         // Nine descendant steps over 250 nested groups.
         "descendants" => svg(&format!("<style>y{} .x{{fill:#F00}}</style>{}", " g".repeat(8), deep(250))),
+        // A list of 990 selectors sharing 110,000 declarations (45 s and 3.5 GB before PR 1335).
+        "list" => {
+            let list: Vec<String> = (0..990).map(|i| format!(".c{i}")).collect();
+            svg(&format!("<style>{}{{{}}}</style><rect class=\"c1\" width=\"9\" height=\"9\"/>", list.join(","), "fill:red;".repeat(110_000)))
+        }
         // One rule of 450,000 declarations.
         "declarations" => svg(&format!("<style>.x{{{}}}</style><rect class=\"x\" width=\"9\" height=\"9\"/>", "fill:red;".repeat(450_000))),
         // One style attribute of 450,000 declarations.
@@ -146,6 +151,7 @@ fn hostile_pages_finish_within_a_time_and_memory_budget() {
         ("compound-selector", costly_style("compound"), false),
         ("descendant-selector", costly_style("descendants"), false),
         ("declarations", costly_style("declarations"), false),
+        ("declarations-shared", costly_style("list"), false),
         ("style-attribute", costly_style("attribute"), false),
     ];
     for (name, page, compiles) in cases {

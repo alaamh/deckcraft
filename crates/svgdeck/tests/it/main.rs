@@ -629,3 +629,26 @@ fn style_rules_that_cost_more_than_their_count_are_refused_before_they_are_match
     let styled = one(&format!("<style>{rules}</style>{groups}"));
     assert!(!shapes(&styled).is_empty());
 }
+
+/// The declarations bound counts what the style parser copies, a rule's declarations for each
+/// selector of its own list, not every rule times every declaration of the page (review RV1210F-5:
+/// 1,100 rules of one declaration and 600 of three were refused though they cost nothing), and the
+/// text bound counts the declarations whose line the parser finds, not the text's length alone
+/// (a 90 KB embedded font in one `<style>` was refused).
+#[test]
+fn ordinary_style_sheets_compile_whatever_their_rule_count_or_length() {
+    use deckcraft_svgdeck::StyleCost;
+    let rect = r#"<rect class="c1" width="9" height="9"/>"#;
+    let one_each: String = (0..1_100).map(|i| format!(".c{i}{{fill:#F00}}")).collect();
+    assert_eq!(shapes(&one(&format!("<style>{one_each}</style>{rect}"))).len(), 1);
+    let three_each: String = (0..600).map(|i| format!(".c{i}{{fill:#F00;stroke:#000;opacity:1}}")).collect();
+    assert_eq!(shapes(&one(&format!("<style>{three_each}</style>{rect}"))).len(), 1);
+    // An embedded font: one rule over 64 KiB, cheap to parse.
+    let font = format!("@font-face{{font-family:Brand;src:url(data:font/woff2;base64,{})}}", "QUJD".repeat(22_500));
+    assert!(font.len() > 90_000);
+    assert_eq!(shapes(&one(&format!("<style>{font} .c1{{fill:#F00}}</style>{rect}"))).len(), 1);
+    // A selector list sharing many declarations is still refused: each is copied for each selector.
+    let list: Vec<String> = (0..990).map(|i| format!(".c{i}")).collect();
+    let shared = page(&format!("<style>{}{{{}}}</style>{rect}", list.join(","), "fill:red;".repeat(2_000)));
+    assert_eq!(refused(&[&shared]), Error::Page { page: 1, reason: PageError::StyleTooCostly(StyleCost::Copies) });
+}

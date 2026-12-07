@@ -9,7 +9,7 @@ use deckcraft_model::style::LineEnd;
 use crate::text::{self, TextItem};
 use crate::{
     MAX_ELEMENTS, MAX_MARKER_RULES, MAX_MARKER_VALUES, MAX_PAGE_BYTES, MAX_SELECTOR_STEPS, MAX_SHAPES, MAX_STYLE_COPIES, MAX_STYLE_DECLARATIONS,
-    MAX_STYLE_RULES, MAX_STYLE_TEXT_SQUARE, MAX_STYLE_WORK, PageError, StyleCost,
+    MAX_STYLE_RULES, MAX_STYLE_TEXT_WORK, MAX_STYLE_WORK, PageError, StyleCost,
 };
 
 type Node<'a, 'i> = roxmltree::Node<'a, 'i>;
@@ -130,12 +130,13 @@ fn parse(svg: &str) -> Result<roxmltree::Document<'_>, PageError> {
 ///   one rule a selector). More than [`MAX_STYLE_RULES`], or more than [`MAX_STYLE_WORK`] divided
 ///   by the elements, is refused (review RV1331-7: 200,000 rules over 19,000 elements took more
 ///   than 180 s).
-/// - Text: the style parser finds each declaration's line from the start of its text, so the
-///   squares of the `<style>` texts' and `style` attributes' lengths are summed
-///   ([`MAX_STYLE_TEXT_SQUARE`]; one rule or one attribute of 450,000 declarations took more
-///   than 180 s).
-/// - Declarations the parser copies, counted from above as rules times colons
-///   ([`MAX_STYLE_DECLARATIONS`]).
+/// - Text: the style parser finds each declaration's line from the start of its text, so each
+///   `<style>` text's and `style` attribute's places that can find one times its length are
+///   summed ([`MAX_STYLE_TEXT_WORK`], [`TextCost`]; one rule or one attribute of 450,000
+///   declarations took more than 180 s). A long text of few declarations (an embedded font) is
+///   cheap and passes.
+/// - Declarations the parser copies ([`MAX_STYLE_DECLARATIONS`], [`TextCost`]): a rule's
+///   declarations for each selector of its list.
 /// - Selectors: the sheets are parsed with the parser the SVG parser uses and every selector is
 ///   matched against every element as it matches them, each step counted
 ///   ([`MAX_SELECTOR_STEPS`]): a compound checks each of its parts and each descendant step
@@ -145,39 +146,30 @@ fn parse(svg: &str) -> Result<roxmltree::Document<'_>, PageError> {
 /// - Then the declarations copied to the elements matched ([`MAX_STYLE_COPIES`]).
 fn style_bound(doc: &roxmltree::Document<'_>) -> Result<(), PageError> {
     let mut rules = 0u64;
-    let mut colons = 0u64;
-    let mut square = 0u64;
+    let mut cost = TextCost::default();
     let mut elements = 0usize;
     let mut sheets = Vec::new();
     for node in doc.descendants().filter(roxmltree::Node::is_element) {
         elements += 1;
         if let Some(style) = node.attribute("style") {
-            square = square.saturating_add((style.len() as u64).saturating_pow(2));
+            cost.add(style);
         }
         if node.tag_name().name() == "style" {
-            let mut len = 0u64;
             for text in node.children().filter(roxmltree::Node::is_text).filter_map(|t| t.text()) {
-                len = len.saturating_add(text.len() as u64);
-                for b in text.bytes() {
-                    match b {
-                        b'{' | b',' => rules += 1,
-                        b':' => colons += 1,
-                        _ => {}
-                    }
-                }
+                rules = rules.saturating_add(text.bytes().filter(|b| matches!(b, b'{' | b',')).count() as u64);
+                cost.add(text);
                 sheets.push(text);
             }
-            square = square.saturating_add(len.saturating_pow(2));
         }
     }
     let most = MAX_STYLE_RULES.min(MAX_STYLE_WORK / elements.max(1));
     if rules > most as u64 {
         return Err(PageError::TooManyStyleRules(most));
     }
-    if square > MAX_STYLE_TEXT_SQUARE {
+    if cost.work > MAX_STYLE_TEXT_WORK {
         return Err(PageError::StyleTooCostly(StyleCost::Text));
     }
-    if rules.saturating_mul(colons) > MAX_STYLE_DECLARATIONS {
+    if cost.declarations > MAX_STYLE_DECLARATIONS {
         return Err(PageError::StyleTooCostly(StyleCost::Copies));
     }
     if sheets.is_empty() {
@@ -206,6 +198,53 @@ fn style_bound(doc: &roxmltree::Document<'_>) -> Result<(), PageError> {
         return Err(PageError::StyleTooCostly(StyleCost::Copies));
     }
     Ok(())
+}
+
+/// What the style parser's own work on a page's style texts costs, counted from above in one scan
+/// of each text (the parser reads each `<style>` text and each `style` attribute on its own).
+///
+/// - `work`: the places that can find a line from the start of the text (an identifier, a byte
+///   or a value not found, a value left empty), times the text's length. A declaration has at
+///   most two (the term after its value, an empty value) and needs a `:`; a `#` may add one, an
+///   `@` one, and a rule set or a failed declaration three, each set opened by a `{` or ended by
+///   the text.
+/// - `declarations`: the declarations copied, a rule set's for each selector of its list. Each
+///   declaration needs its own `:`, a set's declarations come after the `{` that ends its
+///   selectors, and each selector past the first needs a `,` before that `{`. Whatever the
+///   parser takes for strings, comments or blocks, each (comma, colon) pair of one set has a `{`
+///   between them and no pair is counted for two sets, so the colons plus the (comma, colon)
+///   pairs with a `{` between them bound it, grammar aside.
+#[derive(Debug, Default)]
+struct TextCost {
+    work: u64,
+    declarations: u64,
+}
+
+impl TextCost {
+    fn add(&mut self, text: &str) {
+        let mut places = 3u64;
+        let mut commas = 0u64;
+        // The commas before the last `{` seen.
+        let mut before_open = 0u64;
+        let mut declarations = 0u64;
+        for b in text.bytes() {
+            match b {
+                b',' => commas += 1,
+                b'{' => {
+                    before_open = commas;
+                    places = places.saturating_add(3);
+                }
+                b':' => {
+                    declarations = declarations.saturating_add(1).saturating_add(before_open);
+                    places = places.saturating_add(2);
+                }
+                b'#' | b'@' => places = places.saturating_add(1),
+                _ => {}
+            }
+        }
+        self.work = self.work.saturating_add(places.saturating_mul(text.len() as u64));
+        self.declarations = self.declarations.saturating_add(declarations);
+    }
 }
 
 /// A page element as `simplecss` matches selectors against it, as the SVG parser does, each

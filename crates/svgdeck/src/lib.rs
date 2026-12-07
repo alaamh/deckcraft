@@ -65,13 +65,16 @@ pub const MAX_STYLE_RULES: usize = 2_000;
 /// Style sheet rules times elements one page may have: the SVG parsers match every rule against
 /// every element, so this bounds that work (200 rules on a page of 20,000 elements).
 pub const MAX_STYLE_WORK: usize = 4_000_000;
-/// The sum of the squares of the byte lengths of a page's `<style>` texts and `style` attributes
-/// (one 64 KiB sheet): the style parser finds each declaration's line from the start of its
-/// text, so its time grows with the square of the text.
-pub const MAX_STYLE_TEXT_SQUARE: u64 = 1 << 32;
-/// Declarations the style parser may copy, counted from above as the rules times the
-/// declarations of a page's style sheets: a rule's declarations are copied for each selector of
-/// its list.
+/// The style parser's text work: for each `<style>` text and `style` attribute, the places it
+/// finds a line from the start of the text (counted from above by the bytes that can start one:
+/// two for each `:`, one for each `#` and `@`, three for each `{` and three more) times the
+/// text's byte length, summed. Each such place reads the text up to it, so a text's time grows
+/// with its declarations times its length, not with its length alone: a 90 KB embedded font is
+/// cheap, 8,000 declarations in 72 KB are not (review RV1210F-5).
+pub const MAX_STYLE_TEXT_WORK: u64 = 1 << 30;
+/// Declarations the style parser may copy: a rule's declarations are copied for each selector of
+/// its list. Counted from above, a text at a time, as the colons after each `{` times the commas
+/// before it, plus the colons (review RV1210F-5: never every rule times every declaration).
 pub const MAX_STYLE_DECLARATIONS: u64 = 1 << 20;
 /// Declarations the SVG parser copies to the elements: each rule's declarations to each element
 /// it matches.
@@ -139,8 +142,8 @@ pub enum PageError {
 /// Which cost of a page's style is past its bound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum StyleCost {
-    /// [`MAX_STYLE_TEXT_SQUARE`].
-    #[error("style text is too long to parse")]
+    /// [`MAX_STYLE_TEXT_WORK`].
+    #[error("style text holds too many declarations for its length to parse")]
     Text,
     /// [`MAX_STYLE_DECLARATIONS`] or [`MAX_STYLE_COPIES`].
     #[error("style sheets copy too many declarations to the elements")]
